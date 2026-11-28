@@ -56,13 +56,33 @@ pub fn load_any_file_with_metadata(path: &Path) -> Result<LoadedFile> {
         "html" | "htm" => load_html(path),
         _ => {
             let bytes = std::fs::read(path)?;
-            Ok(decode_text_bytes(&bytes))
+            Ok(text_with_line_endings(&decode_text_bytes(&bytes), false))
         }
     }?;
     Ok(LoadedFile {
         text,
         epub_toc: Vec::new(),
     })
+}
+
+pub(crate) fn text_with_line_endings(text: &str, windows: bool) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' | '\n' => {
+                if ch == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                if windows {
+                    output.push('\r');
+                }
+                output.push('\n');
+            }
+            _ => output.push(ch),
+        }
+    }
+    output
 }
 
 fn decode_text_bytes(bytes: &[u8]) -> String {
@@ -1054,6 +1074,20 @@ fn looks_like_list_item(line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{is_probably_meaningful_pdf_text, normalize_pdf_paragraphs};
+
+    #[test]
+    fn plain_text_line_endings_preserve_content_and_blank_lines() {
+        for (input, lf) in [
+            ("", ""), ("solo", "solo"), ("\r\n", "\n"),
+            ("caffè\r\n\r\nβ\rγ\n", "caffè\n\nβ\nγ\n"),
+            ("a\rb", "a\nb"), ("a\n\nb", "a\n\nb"),
+        ] {
+            let crlf = lf.replace('\n', "\r\n");
+            assert_eq!(super::text_with_line_endings(input, false), lf);
+            assert_eq!(super::text_with_line_endings(input, true), crlf);
+            assert_eq!(super::text_with_line_endings(&crlf, true), crlf);
+        }
+    }
 
     #[test]
     fn pdf_text_heuristic_accepts_normal_text() {

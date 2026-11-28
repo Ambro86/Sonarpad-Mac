@@ -1,8 +1,11 @@
 Seznam změn
 
-Verze 0.5.7 - 18. listopadu 2026
+Verze 0.5.7 - 29. listopadu 2026
 
 1. Když TMDB označí film nebo seriál jako animovaný, Sonarpad automaticky vyhledá titul na AniListu. Gemini využije ilustrace postav jako pomůcku při jejich rozpoznávání ve scéně. Pokud titul nelze spolehlivě určit nebo chybějí obrázky, tvorba audiopopisu pokračuje jako obvykle.
+2. Nabídka Úpravy umožňuje vrátit a zopakovat změnu, vyjmout, kopírovat, vložit a vybrat vše.
+3. Nabídka kategorií podcastů a možnosti rychlosti, výšky a hlasitosti řeči používají jazyk rozhraní.
+4. V nastavení lze pro ukládání textu zvolit konce řádků Unix (LF, výchozí) nebo Windows (CRLF). Při otevření se rozpoznají také konce řádků systému Windows a klasického Macu.
 
 Verze 0.5.6 - 16. listopadu 2026
 

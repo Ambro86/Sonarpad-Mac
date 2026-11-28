@@ -106,7 +106,7 @@ fn media_wildcard() -> &'static str {
 fn choose_input(parent: &Dialog) -> Option<PathBuf> {
     let dialog = FileDialog::builder(parent)
         .with_message(&tr("media_transcription.open_title"))
-        .with_wildcard(media_wildcard())
+        .with_wildcard(&crate::localized_file_filter(media_wildcard()))
         .with_style(FileDialogStyle::Open | FileDialogStyle::FileMustExist)
         .build();
     if dialog.show_modal() == ID_OK {

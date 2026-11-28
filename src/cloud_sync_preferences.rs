@@ -14,6 +14,7 @@ const NEWS: &[(&str,&str)] = &[("italian","it"),("english","en"),("french","fr")
 fn news_code(name: &str, mac: bool) -> Option<&'static str> {
     NEWS.iter().find(|(n,c)| *n == name && (!mac || !["en","pt-br"].contains(c))).map(|(_,code)|*code)
 }
+const LEGACY_MAC_SEEK: &[u64] = &[5,10,20,30,40,50,60,90,120,150,180];
 fn field(id: &str, mac: bool) -> Option<&'static str> {
     Some(match id {
         "activation.code" => "rai_luce_code",
@@ -31,7 +32,7 @@ fn field(id: &str, mac: bool) -> Option<&'static str> {
         "converter.flac_compression" => "converter_flac_compression",
         "tv.audio_description" if mac => "prefer_raiplay_audio_description",
         "reader.sleep_minutes" if !mac => "sleep_timer_minutes",
-        "playback.seek_seconds" if !mac => "audiobook_skip_seconds",
+        "playback.seek_seconds" | "playback.seek_seconds_extra" => if mac { "media_seek_seconds" } else { "audiobook_skip_seconds" },
         "weather.city" => "weather_city_query",
         "weather.unit" => "weather_temperature_unit",
         "podcast.country" => "podcast_directory_country",
@@ -57,6 +58,7 @@ fn valid(id: &str, v: &Value) -> bool {
         "reader.auto_bookmark" | "tv.audio_description" => v.is_boolean(),
         "cutter.seek_ms" => v.as_u64().is_some_and(|n| [1000,5000,10000,30000,60000,120000,300000,600000].contains(&n)),
         "reader.sleep_minutes" => v.as_u64().is_some_and(|n| n <= 120),
+        "playback.seek_seconds_extra" => v.as_u64().is_some_and(|n| matches!(n, 0..=9 | 301..=7200)),
         "playback.seek_seconds" => v.as_u64().is_some_and(|n| (10..=300).contains(&n)),
         "converter.format" => v.as_str().is_some_and(|s| ["mp3","aac","m4b","mp4","avi","mov","opus","ogg","flac","wav","aiff"].contains(&s)),
         "converter.wav_depth" => v.as_str().is_some_and(|s| ["pcm16","pcm24","pcm32","float32"].contains(&s)),
@@ -64,7 +66,7 @@ fn valid(id: &str, v: &Value) -> bool {
         "converter.ogg_quality" => v.as_u64().is_some_and(|n| n <= 10),
         "converter.flac_compression" => v.as_u64().is_some_and(|n| n <= 12),
         "playback.audiobook_speed" => v.as_f64().is_some_and(|n| (0.5..=2.0).contains(&n)),
-        "mac.playback.seek_seconds" => v.as_u64().is_some_and(|n| [5,10,20,30,40,50,60,90,120,150,180].contains(&n)),
+        "mac.playback.seek_seconds" => v.as_u64().is_some_and(|n| LEGACY_MAC_SEEK.contains(&n)),
         _ => v.as_str().is_some_and(|s| s.chars().count() <= 256),
     }
 }
@@ -87,6 +89,7 @@ pub fn export(s: &Value, mac: bool) -> Value {
         "tv.audio_description",
         "reader.sleep_minutes",
         "playback.seek_seconds",
+        "playback.seek_seconds_extra",
         "weather.city",
         "weather.unit",
         "podcast.country",
@@ -99,6 +102,15 @@ pub fn export(s: &Value, mac: bool) -> Value {
         let Some(key) = field(id, mac) else { continue };
         let Some(raw) = s.get(key) else { continue };
         let v = match id {
+            "playback.seek_seconds" | "playback.seek_seconds_extra" => {
+                let Some(seconds @ 1..=7200) = raw.as_u64() else { continue };
+                let legacy = seconds.clamp(10, 300);
+                json!(if id == "playback.seek_seconds" { legacy } else if seconds == legacy { 0 } else { seconds })
+            }
+            "mac.playback.seek_seconds" => {
+                let Some(seconds) = raw.as_u64() else { continue };
+                json!(LEGACY_MAC_SEEK.iter().min_by_key(|v| v.abs_diff(seconds)).unwrap())
+            }
             "sonartube.search_type" => json!(
                 SEARCH
                     .get(raw.as_u64().unwrap_or(0) as usize)
@@ -145,11 +157,24 @@ pub fn project(rows: &Value, mac: bool) -> Result<Value, String> {
     Ok(json!(out))
 }
 pub fn apply(s: &mut Value, rows: &Value, mac: bool) -> Result<(), String> {
-    for row in project(rows, mac)?.as_array().ok_or("invalid_preference")? {
+    let projected = project(rows, mac)?;
+    let rows = projected.as_array().ok_or("invalid_preference")?;
+    let shared = rows.iter().any(|r| r["id"] == "playback.seek_seconds");
+    let extra = rows.iter().find(|r| r["id"] == "playback.seek_seconds_extra")
+        .and_then(|r| r["data"]["value"].as_u64());
+    for row in rows {
         let id = row["id"].as_str().ok_or("invalid_preference")?;
         let key = field(id, mac).ok_or("invalid_preference")?;
         let v = &row["data"]["value"];
         if id == "activation.code" && valid(id, &s[key]) { continue; }
+        if id == "playback.seek_seconds_extra" || (id == "mac.playback.seek_seconds" && shared) {
+            continue;
+        }
+        if id == "playback.seek_seconds" {
+            s[key] = extra.filter(|n| *n > 0 && Some((*n).clamp(10, 300)) == v.as_u64())
+                .map_or_else(|| v.clone(), |n| json!(n));
+            continue;
+        }
         if id == "weather.city"
             && !mac
             && !s["weather_city"].is_null()
@@ -175,6 +200,22 @@ pub fn apply(s: &mut Value, rows: &Value, mac: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mac_seek_uses_shared_seconds_and_accepts_legacy_only_snapshots() {
+        let mut mac = json!({});
+        let legacy = json!({"id":"mac.playback.seek_seconds","data":{"value":90}});
+        apply(&mut mac, &json!([legacy]), true).unwrap();
+        assert_eq!(mac["media_seek_seconds"], 90);
+        for seconds in [1, 5, 15, 60, 275, 600, 7200] {
+            let mut rows = export(&json!({"audiobook_skip_seconds": seconds}), false);
+            rows.as_array_mut().unwrap().push(legacy.clone());
+            apply(&mut mac, &rows, true).unwrap();
+            assert_eq!(mac["media_seek_seconds"], seconds);
+            let mut windows = json!({});
+            apply(&mut windows, &export(&mac, true), false).unwrap();
+            assert_eq!(windows["audiobook_skip_seconds"], seconds);
+        }
+    }
     #[test]
     fn mobile_desktop_module_preferences_round_trip() {
         let rows = json!([

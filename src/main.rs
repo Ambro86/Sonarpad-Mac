@@ -7,6 +7,7 @@ mod cloud_sync_preferences;
 mod cloud_sync_window;
 mod result_labels;
 mod youtube_playback;
+mod youtube_save_attempt;
 mod sonarmusic_window;
 mod menu_shortcuts;
 #[cfg(target_os = "macos")]
@@ -96,6 +97,13 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
+// Standard wxWidgets edit command IDs (wx/defs.h).
+const ID_EDIT_UNDO: i32 = 5007;
+const ID_EDIT_REDO: i32 = 5008;
+const ID_EDIT_CUT: i32 = 5031;
+const ID_EDIT_COPY: i32 = 5032;
+const ID_EDIT_PASTE: i32 = 5033;
+const ID_EDIT_SELECT_ALL: i32 = 5037;
 const ID_OPEN: i32 = 101;
 #[cfg(target_os = "macos")]
 const ID_EXIT: i32 = wxdragon::ffi::WXD_ID_EXIT as i32;
@@ -512,6 +520,8 @@ struct Settings {
     last_audiobook_save_dir: String,
     #[serde(default = "default_text_save_format")]
     last_text_save_format: String,
+    #[serde(default)]
+    windows_line_endings: bool,
     #[serde(default = "default_youtube_save_format")]
     last_youtube_save_format: String,
     #[serde(default)]
@@ -664,6 +674,7 @@ impl Settings {
             last_audiobook_format: default_audiobook_format(),
             last_audiobook_save_dir: String::new(),
             last_text_save_format: default_text_save_format(),
+            windows_line_endings: false,
             last_youtube_save_format: default_youtube_save_format(),
             last_text_save_dir: String::new(),
             recent_text_files: Vec::new(),
@@ -1054,6 +1065,23 @@ struct UiStrings {
     button_back_30: String,
     button_forward_30: String,
     menu_file: String,
+    menu_edit: String,
+    menu_undo: String,
+    menu_undo_help: String,
+    menu_redo: String,
+    menu_redo_help: String,
+    menu_cut: String,
+    menu_cut_help: String,
+    menu_copy: String,
+    menu_copy_help: String,
+    menu_paste: String,
+    menu_paste_help: String,
+    menu_select_all: String,
+    menu_select_all_help: String,
+    line_endings_label: String,
+    browse_podcast_categories: String,
+    speech_rate_labels: [String; 7],
+    speech_level_labels: [String; 5],
     document_new: String,
     document_close: String,
     document_next: String,
@@ -1598,7 +1626,19 @@ fn install_wx_translations(ui_language: &str) {
 }
 
 fn localized_file_filter(filter: &str) -> String {
-    if normalize_ui_language(&Settings::load().ui_language) != "de" {
+    let language = normalize_ui_language(&Settings::load().ui_language);
+    if language == "en" {
+        return filter.replace("Tutti|", "All files|")
+            .replace("Tutti i file|", "All files|")
+            .replace("Supportati|", "Supported files|")
+            .replace("OPML o TXT|", "OPML or TXT|")
+            .replace("Testo|", "Text|")
+            .replace("Immagini|", "Images|")
+            .replace("File audio (", "Audio files (")
+            .replace("File MP4 (", "MP4 files (")
+            .replace("Progetto Sonarpad|", "Sonarpad project|");
+    }
+    if language != "de" {
         return filter.to_string();
     }
     filter.replace("Tutti|*.*", "Alle Dateien|*.*")
@@ -2096,45 +2136,29 @@ fn get_language_name_it(locale: &str) -> String {
     }
 }
 
-const RATE_PRESETS: [(&str, i32); 7] = [
-    ("Molto lenta", -60),
-    ("Lenta", -30),
-    ("Meno veloce", -15),
-    ("Normale", 0),
-    ("Veloce", 15),
-    ("Più veloce", 30),
-    ("Molto veloce", 60),
+const RATE_PRESETS: [i32; 7] = [-60, -30, -15, 0, 15, 30, 60];
+
+const PITCH_PRESETS: [i32; 5] = [-40, -20, 0, 20, 40];
+
+const VOLUME_PRESETS: [i32; 5] = [40, 70, 100, 140, 180];
+
+const MEDIA_SEEK_PRESETS_SECONDS: &[u32] = &[
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 20, 30, 40, 45, 50, 60, 70, 80, 90, 100, 110, 120,
+    130, 140, 150, 160, 170, 180, 190, 200, 210, 220, 230, 240, 250, 260, 270, 280, 290, 300,
+    600, 900, 1800, 3600, 7200,
 ];
 
-const PITCH_PRESETS: [(&str, i32); 5] = [
-    ("Molto basso", -40),
-    ("Basso", -20),
-    ("Normale", 0),
-    ("Alto", 20),
-    ("Molto alto", 40),
-];
-
-const VOLUME_PRESETS: [(&str, i32); 5] = [
-    ("Molto basso", 40),
-    ("Basso", 70),
-    ("Normale", 100),
-    ("Alto", 140),
-    ("Molto alto", 180),
-];
-
-const MEDIA_SEEK_PRESETS_SECONDS: [u32; 11] = [5, 10, 20, 30, 40, 50, 60, 90, 120, 150, 180];
-
-fn nearest_preset_index(presets: &[(&str, i32)], value: i32) -> usize {
+fn nearest_preset_index(presets: &[i32], value: i32) -> usize {
     presets
         .iter()
         .enumerate()
-        .min_by_key(|(_, (_, v))| (*v - value).abs())
+        .min_by_key(|(_, v)| (**v - value).abs())
         .map(|(idx, _)| idx)
         .unwrap_or(0)
 }
 
 fn normalize_media_seek_seconds(value: u32) -> u32 {
-    if MEDIA_SEEK_PRESETS_SECONDS.contains(&value) {
+    if (1..=7200).contains(&value) {
         value
     } else {
         default_media_seek_seconds()
@@ -2148,6 +2172,7 @@ fn current_media_seek_seconds() -> u32 {
 fn media_seek_label(seconds: u32, ui_language: &str) -> String {
     match ui_language {
         "it" => match seconds {
+            1 => "1 secondo".to_string(),
             60 => "1 minuto".to_string(),
             90 => "1 minuto e 30 secondi".to_string(),
             120 => "2 minuti".to_string(),
@@ -2156,6 +2181,7 @@ fn media_seek_label(seconds: u32, ui_language: &str) -> String {
             _ => format!("{seconds} secondi"),
         },
         "es" => match seconds {
+            1 => "1 segundo".to_string(),
             60 => "1 minuto".to_string(),
             90 => "1 minuto y 30 segundos".to_string(),
             120 => "2 minutos".to_string(),
@@ -2164,6 +2190,7 @@ fn media_seek_label(seconds: u32, ui_language: &str) -> String {
             _ => format!("{seconds} segundos"),
         },
         "pt" => match seconds {
+            1 => "1 segundo".to_string(),
             60 => "1 minuto".to_string(),
             90 => "1 minuto e 30 segundos".to_string(),
             120 => "2 minutos".to_string(),
@@ -2172,6 +2199,7 @@ fn media_seek_label(seconds: u32, ui_language: &str) -> String {
             _ => format!("{seconds} segundos"),
         },
         "fr" => match seconds {
+            1 => "1 seconde".to_string(),
             60 => "1 minute".to_string(),
             90 => "1 minute et 30 secondes".to_string(),
             120 => "2 minutes".to_string(),
@@ -2180,6 +2208,8 @@ fn media_seek_label(seconds: u32, ui_language: &str) -> String {
             _ => format!("{seconds} secondes"),
         },
         "cs" => match seconds {
+            1 => "1 sekunda".to_string(),
+            2..=4 => format!("{seconds} sekundy"),
             60 => "1 minuta".to_string(),
             90 => "1 minuta a 30 sekund".to_string(),
             120 => "2 minuty".to_string(),
@@ -2188,6 +2218,7 @@ fn media_seek_label(seconds: u32, ui_language: &str) -> String {
             _ => format!("{seconds} sekund"),
         },
         "de" => match seconds {
+            1 => "1 Sekunde".to_string(),
             60 => "1 Minute".to_string(),
             90 => "1 Minute und 30 Sekunden".to_string(),
             120 => "2 Minuten".to_string(),
@@ -2196,6 +2227,7 @@ fn media_seek_label(seconds: u32, ui_language: &str) -> String {
             _ => format!("{seconds} Sekunden"),
         },
         "pl" => match seconds {
+            1 => "1 sekunda".to_string(),
             60 => "1 minuta".to_string(),
             90 => "1 minuta i 30 sekund".to_string(),
             120 => "2 minuty".to_string(),
@@ -2204,6 +2236,7 @@ fn media_seek_label(seconds: u32, ui_language: &str) -> String {
             _ => format!("{seconds} sekund"),
         },
         _ => match seconds {
+            1 => "1 second".to_string(),
             60 => "1 minute".to_string(),
             90 => "1 minute 30 seconds".to_string(),
             120 => "2 minutes".to_string(),
@@ -3870,7 +3903,7 @@ fn prompt_text_save_path(
     result
 }
 
-fn save_text_to_path(path_buf: &Path, text: &str) -> Result<(), String> {
+fn save_text_to_path(path_buf: &Path, text: &str, windows_line_endings: bool) -> Result<(), String> {
     match path_buf
         .extension()
         .and_then(|ext| ext.to_str())
@@ -3885,7 +3918,7 @@ fn save_text_to_path(path_buf: &Path, text: &str) -> Result<(), String> {
                 .unwrap_or("Sonarpad");
             write_pdf_text(path_buf, title, text)
         }
-        _ => std::fs::write(path_buf, text)
+        _ => std::fs::write(path_buf, file_loader::text_with_line_endings(text, windows_line_endings).as_bytes())
             .map_err(|err| format!("salvataggio file {} fallito: {}", path_buf.display(), err)),
     }
 }
@@ -4202,7 +4235,8 @@ fn save_current_document(
         path
     };
 
-    let result = save_text_to_path(&path_buf, &current_text);
+    let windows_line_endings = settings.lock().unwrap().windows_line_endings;
+    let result = save_text_to_path(&path_buf, &current_text, windows_line_endings);
     let ui = current_ui_strings();
 
     match result {
@@ -4248,7 +4282,8 @@ fn save_current_document_as(
     };
 
     let current_text = text_ctrl.get_value();
-    let result = save_text_to_path(&path, &current_text);
+    let windows_line_endings = settings.lock().unwrap().windows_line_endings;
+    let result = save_text_to_path(&path, &current_text, windows_line_endings);
     let ui = current_ui_strings();
 
     match result {
@@ -11099,13 +11134,13 @@ fn rebuild_podcasts_menu(
         let _ = categories_menu.append_submenu(
             category_submenu,
             &category.name,
-            "Sfoglia i podcast della categoria",
+            &ui.browse_podcast_categories,
         );
     }
     let _ = podcasts_menu.append_submenu(
         categories_menu,
-        "Sfoglia per categorie",
-        "Sfoglia podcast per categoria",
+        &ui.browse_podcast_categories,
+        &ui.browse_podcast_categories,
     );
     let _ = podcasts_menu.append_command(
         ID_PODCASTS_DELETE,
@@ -14400,7 +14435,7 @@ fn open_settings_dialog(
 
     let dialog = Dialog::builder(parent, &ui.settings_title)
         .with_style(DialogStyle::DefaultDialogStyle | DialogStyle::ResizeBorder)
-        .with_size(560, if cfg!(target_os = "macos") { 685 } else { 585 })
+        .with_size(560, if cfg!(target_os = "macos") { 725 } else { 625 })
         .build();
     let panel = Panel::builder(&dialog).build();
     let root = BoxSizer::builder(Orientation::Vertical).build();
@@ -14417,6 +14452,17 @@ fn open_settings_dialog(
     let choice_ui_lang = Choice::builder(&panel).build();
     ui_lang_row.add(&choice_ui_lang, 1, SizerFlag::Expand | SizerFlag::All, 5);
     root.add_sizer(&ui_lang_row, 0, SizerFlag::Expand, 0);
+
+    let endings_row = BoxSizer::builder(Orientation::Horizontal).build();
+    let endings_label = StaticText::builder(&panel).with_label(&ui.line_endings_label).build();
+    endings_row.add(&endings_label, 0, SizerFlag::AlignCenterVertical | SizerFlag::All, 5);
+    let choice_endings = Choice::builder(&panel).build();
+    choice_endings.set_accessibility_label(&ui.line_endings_label);
+    choice_endings.append("Unix (LF)");
+    choice_endings.append("Windows (CRLF)");
+    choice_endings.set_selection(u32::from(settings_before.windows_line_endings));
+    endings_row.add(&choice_endings, 1, SizerFlag::Expand | SizerFlag::All, 5);
+    root.add_sizer(&endings_row, 0, SizerFlag::Expand, 0);
 
     let news_lang_row = BoxSizer::builder(Orientation::Horizontal).build();
     news_lang_row.add(
@@ -14497,7 +14543,7 @@ fn open_settings_dialog(
         5,
     );
     let choice_rate = Choice::builder(&panel).build();
-    for (label, _) in RATE_PRESETS {
+    for label in &ui.speech_rate_labels {
         choice_rate.append(label);
     }
     choice_rate.set_selection(nearest_preset_index(&RATE_PRESETS, settings_before.rate) as u32);
@@ -14514,7 +14560,7 @@ fn open_settings_dialog(
         5,
     );
     let choice_pitch = Choice::builder(&panel).build();
-    for (label, _) in PITCH_PRESETS {
+    for label in &ui.speech_level_labels {
         choice_pitch.append(label);
     }
     choice_pitch.set_selection(nearest_preset_index(&PITCH_PRESETS, settings_before.pitch) as u32);
@@ -14531,7 +14577,7 @@ fn open_settings_dialog(
         5,
     );
     let choice_volume = Choice::builder(&panel).build();
-    for (label, _) in VOLUME_PRESETS {
+    for label in &ui.speech_level_labels {
         choice_volume.append(label);
     }
     choice_volume
@@ -14565,20 +14611,15 @@ fn open_settings_dialog(
         5,
     );
     let choice_media_seek = Choice::builder(&panel).build();
-    for seconds in MEDIA_SEEK_PRESETS_SECONDS {
+    let selected_seconds = normalize_media_seek_seconds(settings_before.media_seek_seconds);
+    let mut seek_options = MEDIA_SEEK_PRESETS_SECONDS.to_vec();
+    let media_seek_index = seek_options.binary_search(&selected_seconds).unwrap_or_else(|index| {
+        seek_options.insert(index, selected_seconds);
+        index
+    });
+    for &seconds in &seek_options {
         choice_media_seek.append(&media_seek_label(seconds, &settings_before.ui_language));
     }
-    let selected_media_seek_seconds =
-        normalize_media_seek_seconds(settings_before.media_seek_seconds);
-    let media_seek_index = MEDIA_SEEK_PRESETS_SECONDS
-        .iter()
-        .position(|seconds| *seconds == selected_media_seek_seconds)
-        .unwrap_or_else(|| {
-            MEDIA_SEEK_PRESETS_SECONDS
-                .iter()
-                .position(|seconds| *seconds == default_media_seek_seconds())
-                .unwrap_or(0)
-        });
     choice_media_seek.set_selection(media_seek_index as u32);
     media_seek_row.add(&choice_media_seek, 1, SizerFlag::Expand | SizerFlag::All, 5);
     root.add_sizer(&media_seek_row, 0, SizerFlag::Expand, 0);
@@ -15030,15 +15071,15 @@ fn open_settings_dialog(
         }
         let rate = choice_rate
             .get_selection()
-            .and_then(|sel| RATE_PRESETS.get(sel as usize).map(|(_, value)| *value))
+            .and_then(|sel| RATE_PRESETS.get(sel as usize).copied())
             .unwrap_or(0);
         let pitch = choice_pitch
             .get_selection()
-            .and_then(|sel| PITCH_PRESETS.get(sel as usize).map(|(_, value)| *value))
+            .and_then(|sel| PITCH_PRESETS.get(sel as usize).copied())
             .unwrap_or(0);
         let volume = choice_volume
             .get_selection()
-            .and_then(|sel| VOLUME_PRESETS.get(sel as usize).map(|(_, value)| *value))
+            .and_then(|sel| VOLUME_PRESETS.get(sel as usize).copied())
             .unwrap_or(100);
         play_voice_preview(
             preview_text.clone(),
@@ -15081,6 +15122,7 @@ fn open_settings_dialog(
                 &updated.article_sources,
             );
         }
+        updated.windows_line_endings = choice_endings.get_selection() == Some(1);
         updated.voice_engine = voice_engine_from_index(choice_voice_engine.get_selection().unwrap_or(0)).to_string();
         updated.gemini_voice = selected_gemini_voice.borrow().clone();
         updated.gemini_language = selected_gemini_language.borrow().clone();
@@ -15106,16 +15148,16 @@ fn open_settings_dialog(
             updated.system_voice = chosen_system_voice;
         }
         if let Some(sel) = choice_rate.get_selection() {
-            updated.rate = RATE_PRESETS[sel as usize].1;
+            updated.rate = RATE_PRESETS[sel as usize];
         }
         if let Some(sel) = choice_pitch.get_selection() {
-            updated.pitch = PITCH_PRESETS[sel as usize].1;
+            updated.pitch = PITCH_PRESETS[sel as usize];
         }
         if let Some(sel) = choice_volume.get_selection() {
-            updated.volume = VOLUME_PRESETS[sel as usize].1;
+            updated.volume = VOLUME_PRESETS[sel as usize];
         }
         if let Some(sel) = choice_media_seek.get_selection()
-            && let Some(seconds) = MEDIA_SEEK_PRESETS_SECONDS.get(sel as usize)
+            && let Some(seconds) = seek_options.get(sel as usize)
         {
             updated.media_seek_seconds = *seconds;
         }
@@ -15148,7 +15190,8 @@ fn open_settings_dialog(
             || settings_before.rate != updated.rate
             || settings_before.pitch != updated.pitch
             || settings_before.volume != updated.volume;
-        let changed = settings_before.ui_language != updated.ui_language
+        let changed = settings_before.windows_line_endings != updated.windows_line_endings
+            || settings_before.ui_language != updated.ui_language
             || settings_before.news_language != updated.news_language
             || settings_before.language != updated.language
             || settings_before.rai_luce_code != updated.rai_luce_code
@@ -22562,55 +22605,78 @@ fn save_youtube_to_path(
         return Ok(output_path);
     }
 
-    let mut command = ytdlp_command(&ytdlp);
-    configure_ytdlp_for_current_macos(&mut command);
-    command
-        .arg("--extractor-args")
-        .arg(YOUTUBE_PLAYER_EXTRACTOR_ARGS)
-        .arg("--no-playlist")
-        .arg("--socket-timeout")
-        .arg(YTDLP_SOCKET_TIMEOUT_SECS)
-        .arg("--no-warnings")
-        .arg("--newline")
-        .arg("--progress-template")
-        .arg(ytdlp_download_progress_template())
-        .arg("--merge-output-format")
-        .arg("mp4")
-        .arg("-o")
-        .arg(output_path.to_string_lossy().to_string());
-
-    // Windows non usa profili client alternativi: una sola estrazione e gli
-    // stessi selettori MP4. Sul Mac indichiamo solo il FFmpeg bundled, perché
-    // non è necessariamente nel PATH dell'app bundle.
-    if let Some(ffmpeg_path) = ffmpeg_executable_path() {
+    let build_command = |retry: bool| {
+        let mut command = ytdlp_command(&ytdlp);
+        configure_ytdlp_for_current_macos(&mut command);
+        if !retry {
+            command.args(["--extractor-args", YOUTUBE_PLAYER_EXTRACTOR_ARGS]);
+        }
         command
-            .arg("--ffmpeg-location")
-            .arg(ffmpeg_path.to_string_lossy().to_string());
-    }
-    if is_youtube_url(url) && quality == "best" {
-        command.args(["-f", "best[ext=mp4]/best"]);
-    } else if is_youtube_url(url) {
-        command.args([
-            "-f",
-            "best[ext=mp4][height<=720]/best[height<=720]/best",
-        ]);
-    } else if quality == "best" {
-        command.args([
-            "-f",
-            "bestvideo+bestaudio[language=ita]/bestvideo+bestaudio/best",
-        ]);
-    } else {
-        command.args([
-            "-f",
-            "bestvideo[height<=720]+bestaudio[language=ita]/bestvideo[height<=720]+bestaudio/best[height<=720]/best",
-        ]);
-    }
-    command.arg("--").arg(url);
+            .arg("--no-playlist")
+            .arg("--socket-timeout")
+            .arg(YTDLP_SOCKET_TIMEOUT_SECS)
+            .arg("--no-warnings")
+            .arg("--newline")
+            .arg("--progress-template")
+            .arg(ytdlp_download_progress_template())
+            .arg("--merge-output-format")
+            .arg("mp4")
+            .arg("-o")
+            .arg(output_path.to_string_lossy().to_string());
+
+        if let Some(ffmpeg_path) = ffmpeg_executable_path() {
+            command
+                .arg("--ffmpeg-location")
+                .arg(ffmpeg_path.to_string_lossy().to_string());
+        }
+        if retry {
+            let selector = if quality == "best" {
+                "bestvideo[ext=mp4]+bestaudio[ext=m4a]"
+            } else {
+                "bestvideo[ext=mp4][height<=720]+bestaudio[ext=m4a]"
+            };
+            command.args(["-f", selector]);
+        } else if is_youtube_url(url) && quality == "best" {
+            command.args(["-f", "best[ext=mp4]/best"]);
+        } else if is_youtube_url(url) {
+            command.args([
+                "-f",
+                "best[ext=mp4][height<=720]/best[height<=720]/best",
+            ]);
+        } else if quality == "best" {
+            command.args([
+                "-f",
+                "bestvideo+bestaudio[language=ita]/bestvideo+bestaudio/best",
+            ]);
+        } else {
+            command.args([
+                "-f",
+                "bestvideo[height<=720]+bestaudio[language=ita]/bestvideo[height<=720]+bestaudio/best[height<=720]/best",
+            ]);
+        }
+        if !retry && is_youtube_url(url) {
+            command.arg("--progress");
+        }
+        command.arg("--").arg(url);
+        command
+    };
+    let mut command = build_command(false);
     ytdlp_log_command_state("save", &ytdlp, &command);
-    let output = command.output().map_err(|err| {
+    let run_error = |err: std::io::Error| {
         ytdlp_log_spawn_error("save", &err);
-        format!("yt-dlp non avviato: {err}")
-    })?;
+        format!("yt-dlp: {err}")
+    };
+    let youtube = is_youtube_url(url);
+    let mut output = if youtube {
+        youtube_save_attempt::run(&mut command, Duration::from_secs(30))
+    } else {
+        command.output()
+    };
+    if youtube && ffmpeg_executable_path().is_some() && youtube_save_attempt::should_retry(&output) {
+        append_podcast_log("ytdlp.save.retry automatic client, separate MP4 video and M4A audio");
+        output = build_command(true).output();
+    }
+    let output = output.map_err(run_error)?;
     ytdlp_log_output("save", output.status, &output.stdout, &output.stderr);
     if output.status.success() {
         return Ok(output_path);
@@ -31103,8 +31169,20 @@ fn main() {
         rebuild_tools_menu(&tools_menu, &tools_settings_snapshot, ui);
         let tools_menu_settings = Menu::from(tools_menu.as_const_ptr());
 
+        // Standard wxWidgets IDs let Cocoa route clipboard actions to the first responder.
+        let edit_menu = Menu::builder().build();
+        edit_menu.append(ID_EDIT_UNDO, &ui.menu_undo.replace("Cmd+", "Ctrl+"), &ui.menu_undo_help, ItemKind::Normal);
+        edit_menu.append(ID_EDIT_REDO, &ui.menu_redo.replace("Cmd+", "Ctrl+"), &ui.menu_redo_help, ItemKind::Normal);
+        edit_menu.append_separator();
+        edit_menu.append(ID_EDIT_CUT, &ui.menu_cut.replace("Cmd+", "Ctrl+"), &ui.menu_cut_help, ItemKind::Normal);
+        edit_menu.append(ID_EDIT_COPY, &ui.menu_copy.replace("Cmd+", "Ctrl+"), &ui.menu_copy_help, ItemKind::Normal);
+        edit_menu.append(ID_EDIT_PASTE, &ui.menu_paste.replace("Cmd+", "Ctrl+"), &ui.menu_paste_help, ItemKind::Normal);
+        edit_menu.append_separator();
+        edit_menu.append(ID_EDIT_SELECT_ALL, &ui.menu_select_all.replace("Cmd+", "Ctrl+"), &ui.menu_select_all_help, ItemKind::Normal);
+
         let menubar_builder = MenuBar::builder()
             .append(file_menu, &ui.menu_file)
+            .append(edit_menu, &ui.menu_edit)
             .append(articles_menu, &ui.menu_articles)
             .append(podcasts_menu, &ui.menu_podcasts)
             .append(radio_menu, &ui.menu_radio)
@@ -34042,6 +34120,15 @@ fn main() {
             let save_text_as_action_menu = Rc::clone(&save_text_as_action);
             let settings_action_menu = Rc::clone(&settings_action);
             frame.on_menu(move |event| match event.get_id() {
+                // wxWidgets routes clipboard commands to Cocoa but sends undo/redo as wx events.
+                id @ (ID_EDIT_UNDO | ID_EDIT_REDO) => {
+                    if let Some(main_thread) = objc2::MainThreadMarker::new() {
+                        let app = objc2_app_kit::NSApplication::sharedApplication(main_thread);
+                        let action = if id == ID_EDIT_UNDO { objc2::sel!(undo:) } else { objc2::sel!(redo:) };
+                        // Both selectors accept a sender. A nil target uses the active responder chain.
+                        unsafe { app.sendAction_to_from(action, None, None) };
+                    }
+                }
                 ID_START_PLAYBACK => start_action_menu(),
                 ID_PLAY_PAUSE => play_action_menu(),
                 ID_STOP => stop_action_menu(),

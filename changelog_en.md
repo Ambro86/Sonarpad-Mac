@@ -1,8 +1,11 @@
 Changelog
 
-Version 0.5.7 - November 18, 2026
+Version 0.5.7 - November 29, 2026
 
 1. When TMDB identifies an animated film or series, Sonarpad automatically searches AniList. Gemini uses character illustrations to help identify who is on screen. If no reliable match or images are available, audio description continues as usual.
+2. The Edit menu offers Undo, Redo, Cut, Copy, Paste and Select All.
+3. Podcast browsing and the speech rate, pitch and volume options now use the interface language.
+4. Choose Unix (LF) or Windows (CRLF) in Settings when saving text files. Unix is the default. Windows and classic Mac line endings are recognized when opening text.
 
 Version 0.5.6 - November 16, 2026
 
