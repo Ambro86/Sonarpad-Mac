@@ -11,17 +11,19 @@ def section(start: str, end: str) -> str:
 
 
 def test_youtube_open_resolves_stream_before_starting_mpv():
-    resolver = section('fn resolve_youtube_playback_url', 'fn configure_youtube_mpv_command')
+    resolver = (ROOT / 'src' / 'youtube_playback.rs').read_text(encoding='utf-8')
     opener = section('fn open_youtube_with_windows_flow', 'fn find_youtube_temp_download')
-    assert '.arg("-g")' in resolver
-    assert 'YOUTUBE_MPV_STREAM_FORMAT' in resolver
-    assert 'resolve_youtube_playback_url(&ytdlp, url)?' in opener
-    assert 'open_youtube_with_mpv(&playback_url, title)' in opener
+    assert '[Source::Internal, Source::Php, Source::Ytdlp]' in resolver
+    assert 'sonarmusic::resolve_playback(watch, video)' in opener
+    assert 'dailyemotion::resolve(&id, video' in opener
+    assert 'open_youtube_with_mpv_input(url, title, &cancel_requested, direct)' in opener
 
 
 def test_youtube_mpv_uses_normal_url_and_stable_windows_format():
     b = section('fn configure_youtube_mpv_command', 'fn spawn_youtube_mpv')
-    assert '.arg(url)' in b
+    assert 'online && allow_bookmarks' in b
+    assert '--audio-file={audio}' in b
+    assert '--ytdl=no' in b
     assert 'ytdl_hook-ytdl_path={}' in b
     assert '18/best[height<=360][ext=mp4]/best[height<=480]/best' in SOURCE
     assert 'ytdl://' not in b
@@ -29,7 +31,7 @@ def test_youtube_mpv_uses_normal_url_and_stable_windows_format():
 
 
 def test_mac_opening_progress_is_preserved():
-    b = section('let choice_open = choice;', 'let choice_save = choice;')
+    b = section('let youtube_pending_playback_open = Arc::clone(', 'let choice_save = choice;')
     assert 'open_youtube_open_progress_dialog' in b
     assert 'Some(Arc::clone(&cancel_requested))' in b
     assert 'open_youtube_with_windows_flow' in b

@@ -86,6 +86,8 @@ pub struct AudioDescriptionBridgeRequest {
     pub chunks: Vec<AudioDescriptionPreparedChunk>,
     pub language: String,
     pub verbosity: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub user_prompt: String,
     pub allow_extended_pauses: bool,
     pub allow_nonverbal_vocals: bool,
     pub allow_dialogue_overlap: bool,
@@ -535,7 +537,9 @@ pub fn run_audio_description_bridge(
                                 serde_json::json!({"action": "wait"})
                             }
                             AudioDescriptionQuotaDecision::Stop => {
-                                serde_json::json!({"action": "stop"})
+                                // Cancel the whole job, just like the progress dialog.
+                                cancel.store(true, Ordering::SeqCst);
+                                continue;
                             }
                         };
                         writeln!(child_stdin, "{reply}").map_err(|error| {

@@ -1,11 +1,14 @@
 Changelog
 
-Version 0.5.7 - November 29, 2026
+Version 0.5.7 - December 13, 2026
 
 1. When TMDB identifies an animated film or series, Sonarpad automatically searches AniList. Gemini uses character illustrations to help identify who is on screen. If no reliable match or images are available, audio description continues as usual.
 2. The Edit menu offers Undo, Redo, Cut, Copy, Paste and Select All.
 3. Podcast browsing and the speech rate, pitch and volume options now use the interface language.
 4. Choose Unix (LF) or Windows (CRLF) in Settings when saving text files. Unix is the default. Windows and classic Mac line endings are recognized when opening text.
+5. Playback and downloads work again in SonarTube and SonarMusic.
+6. Added DailyEmotion. With the same interface as SonarTube, you can search for videos and channels, add them to your favorites, and play or download videos.
+7. When creating an audio description, you can give Gemini optional instructions such as “Focus on the clothing” or “Describe the looks the characters exchange.” For a sporting event, try “Focus on the action on the field.” You can also ask for “simpler language” or “a less formal tone.” Leave the field blank for the usual audio description. Sonarpad remembers your instructions when you reopen the app, even if you closed the dialog without starting the audio description. You can edit or clear them at any time.
 
 Version 0.5.6 - November 16, 2026
 

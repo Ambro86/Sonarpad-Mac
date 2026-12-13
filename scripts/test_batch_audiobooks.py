@@ -42,11 +42,17 @@ def main():
     needed = {"tokio", "reqwest", "tokio-tungstenite", "serde", "serde_json", "uuid", "chrono", "futures-util", "anyhow", "hex", "rand", "sha2", "url", "rodio", "hound", "docx-rs", "pdf-extract", "pdfium-render", "epub", "calamine", "encoding_rs", "cfb", "html2text", "regex", "quick-xml", "scraper"}
     dependencies = "\n".join(line for line in dependencies.splitlines() if line.split("=", 1)[0].strip() in needed)
     (WORK / "Cargo.toml").write_text('[package]\nname="batch-audiobook-tests"\nversion="0.0.0"\nedition="2024"\n[workspace]\n[[bin]]\nname="batch-audiobook-tests"\npath="main.rs"\n[dependencies]\n' + dependencies, encoding="utf-8")
-    modules = ["file_loader", "edge_tts", "edge_tts_support", "media_join_engine", "batch_audiobooks_engine", "batch_audiobooks_render"]
+    modules = ["file_loader", "edge_gec_v2", "edge_tts", "edge_tts_support", "media_join_engine", "batch_audiobooks_engine", "batch_audiobooks_render"]
     source = '#![allow(dead_code)]\n' + "\n".join(f'#[path={json.dumps((ROOT / "src" / (m+".rs")).as_posix())}] mod {m};' for m in modules)
     source += r'''
 use std::{path::PathBuf,sync::atomic::{AtomicBool,Ordering}};
-struct Settings {voice_engine:String,system_voice:String,voice:String,rate:i32,pitch:i32,volume:i32,disable_blank_line_pauses:bool}
+struct Settings {voice_engine:String,system_voice:String,voice:String,gemini_voice:String,rate:i32,pitch:i32,volume:i32,disable_blank_line_pauses:bool}
+mod gemini_tts {
+    pub const MAX_PARALLEL_REQUESTS: usize = 8;
+    pub async fn synthesize_cancellable(_: &str, _: &str, _: i32, _: i32, _: i32, _: impl Fn() -> bool) -> Result<Option<Vec<u8>>, String> {
+        panic!("this batch fixture exercises the system and Edge engines")
+    }
+}
 fn normalized_voice_engine(s:&str)->String{s.into()}
 fn is_system_voice_engine(s:&str)->bool{s=="system"}
 fn append_podcast_log(s:&str){eprintln!("{s}")}
@@ -62,12 +68,13 @@ fn main(){
     use batch_audiobooks_engine::{run,Status};
     use batch_audiobooks_render::{render,Voice};
     let dir=root();let rt=tokio::runtime::Runtime::new().unwrap();let flag=AtomicBool::new(false);
+    let empty=edge_tts_support::EmptyPassages::new("it-IT-GiuseppeMultilingualNeural".into());
     let voice=Voice{engine:"system".into(),name:"Simulated Apple voice".into(),rate:0,pitch:0,volume:0,disable_blank_line_pauses:false};
     let inputs:Vec<_>=["book.txt","book.html","book.rtf","book.epub"].iter().map(|p|dir.join(p)).collect();
     for ext in ["mp3","m4b","m4a","wav"]{
         let destination=dir.join(format!("outputs-{ext}-{}",uuid::Uuid::new_v4()));
         let mut previous=0;
-        let result=run(&inputs,&destination,ext,false,&flag,|i,o,c,p|render(i,o,&voice,&rt,c,p),|p|{assert!(p.percent>=previous);previous=p.percent;});
+        let result=run(&inputs,&destination,ext,false,&flag,|i,o,c,p|render(i,o,&voice,&rt,&empty,c,p),|p|{assert!(p.percent>=previous);previous=p.percent;});
         assert!(result.finished && !result.cancelled);assert_eq!(result.percent,100);
         for item in &result.items{
             assert_eq!(item.status,Status::Done,"{:?}",item.error);let output=item.output.as_ref().unwrap();
@@ -79,17 +86,17 @@ fn main(){
     }
     let out=dir.join(format!("errors-{}",uuid::Uuid::new_v4()));
     let mixed=vec![dir.join("empty.txt"),dir.join("bad.epub"),dir.join("book.txt")];
-    let result=run(&mixed,&out,"mp3",true,&flag,|i,o,c,p|render(i,o,&voice,&rt,c,p),|_|{});
+    let result=run(&mixed,&out,"mp3",true,&flag,|i,o,c,p|render(i,o,&voice,&rt,&empty,c,p),|_|{});
     assert_eq!(result.items[0].status,Status::Failed);assert_eq!(result.items[1].status,Status::Failed);assert_eq!(result.items[2].status,Status::Done);
     // Resume through the actual Edge cache, with the network deliberately unnecessary.
     let mut cached_voice=voice;cached_voice.engine="edge".into();cached_voice.name="it-IT-ElsaNeural".into();
     let text=file_loader::load_any_file(&inputs[0]).unwrap();let chunks=edge_tts::split_text_edge_audiobook(&text,&cached_voice.name);
     let cache=edge_tts_support::AudiobookCache::open(&app_storage_path("edge-audiobook-jobs"),&chunks,&cached_voice.name,0,0,0).unwrap();
     for index in 0..chunks.len(){cache.store(index,&std::fs::read(dir.join("voice.mp3")).unwrap()).unwrap();}
-    let result=run(&inputs[..1],&out,"wav",false,&flag,|i,o,c,p|render(i,o,&cached_voice,&rt,c,p),|_|{});
+    let result=run(&inputs[..1],&out,"wav",false,&flag,|i,o,c,p|render(i,o,&cached_voice,&rt,&empty,c,p),|_|{});
     assert_eq!(result.items[0].status,Status::Done,"{:?}",result.items[0].error);
     let cancel_out=dir.join(format!("cancel-{}",uuid::Uuid::new_v4()));
-    let result=run(&inputs,&cancel_out,"mp3",false,&flag,|i,o,c,p|render(i,o,&cached_voice,&rt,c,&mut|pct|{p(pct);flag.store(true,Ordering::Relaxed);}),|_|{});
+    let result=run(&inputs,&cancel_out,"mp3",false,&flag,|i,o,c,p|render(i,o,&cached_voice,&rt,&empty,c,&mut|pct|{p(pct);flag.store(true,Ordering::Relaxed);}),|_|{});
     assert!(result.cancelled);assert!(result.items.iter().all(|i|i.status==Status::Cancelled));assert_eq!(std::fs::read_dir(cancel_out).unwrap().count(),0);
     println!("PASS: 4 document types x 4 audiobook formats decoded; empty/corrupt documents; continuation; cached Edge resume; cancellation without partial files. Apple synthesis simulated.");
 }

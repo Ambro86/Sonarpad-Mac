@@ -3865,7 +3865,7 @@ Your entire output MUST be a single JSON object with {output_keys}.
         ])
     if user_prompt and user_prompt.strip():
         user_prompt_parts.append(f"*   **User's Specific Focus:** {user_prompt.strip()}")
-        app_logger.info(f"Custom prompt applied: {user_prompt.strip()[:100]}...")
+        app_logger.info("Custom prompt applied")
     else:
         app_logger.info("No custom prompt provided by user.")
 

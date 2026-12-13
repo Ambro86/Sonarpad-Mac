@@ -2,6 +2,8 @@
 
 mod app_storage;
 mod sonarmusic;
+mod direct_catalog;
+mod dailyemotion;
 mod cloud_sync;
 mod cloud_sync_preferences;
 mod cloud_sync_window;
@@ -169,6 +171,7 @@ const ID_RAIPLAY_SOUND: i32 = 2363;
 const ID_TV: i32 = 2364;
 const ID_TOOLS_WIKIPEDIA: i32 = 2365;
 const ID_TOOLS_YOUTUBE: i32 = 2366;
+const ID_TOOLS_DAILYEMOTION: i32 = 2397;
 const ID_TOOLS_SONARMUSIC: i32 = 2399;
 const ID_TOOLS_ITALIAN_DIRECTORIES: i32 = 2367;
 const ID_TOOLS_WEATHER: i32 = 2368;
@@ -362,7 +365,7 @@ enum PendingSaveDialog {
 #[derive(Clone)]
 enum PendingArticleMenuDialog {
     Folder(String),
-    Source(usize),
+    Source { index: usize, recent: Option<CurrentArticleState> },
 }
 
 enum PodcastDownloadAction {
@@ -487,6 +490,10 @@ struct Settings {
     #[serde(default)]
     youtube_favorites: Vec<YoutubeFavorite>,
     #[serde(default)]
+    dailyemotion_favorites: Vec<YoutubeFavorite>,
+    #[serde(default)]
+    dailyemotion_search_type: u8,
+    #[serde(default)]
     sonartube_search_type: u8,
     #[serde(default)]
     sonarmusic_search_type: String,
@@ -500,6 +507,8 @@ struct Settings {
     rai_luce_code: String,
     #[serde(default)]
     auto_media_bookmark: bool,
+    #[serde(default = "default_true")]
+    show_video_during_playback: bool,
     #[serde(default)]
     auto_audio_describe_tv_recordings: bool,
     #[serde(default = "default_true")]
@@ -552,6 +561,8 @@ struct Settings {
     audio_description_source_volume: f32,
     #[serde(default = "default_audio_description_verbosity")]
     audio_description_verbosity: String,
+    #[serde(default)]
+    audio_description_user_prompt: String,
     #[serde(default = "default_true")]
     audio_description_extended_pauses: bool,
     #[serde(default = "default_true")]
@@ -657,6 +668,8 @@ impl Settings {
             podcast_sources: Vec::new(),
             radio_favorites: Vec::new(),
             youtube_favorites: Vec::new(),
+            dailyemotion_favorites: Vec::new(),
+            dailyemotion_search_type: 0,
             sonartube_search_type: 0,
             sonarmusic_search_type: String::new(),
             sonarmusic_favorites: Vec::new(),
@@ -664,6 +677,7 @@ impl Settings {
             tv_favorites: Vec::new(),
             rai_luce_code: String::new(),
             auto_media_bookmark: false,
+            show_video_during_playback: true,
             auto_audio_describe_tv_recordings: false,
             prefer_raiplay_audio_description: true,
             disable_blank_line_pauses: false,
@@ -690,6 +704,7 @@ impl Settings {
             audio_description_tts_pitch: None,
             audio_description_source_volume: 1.0,
             audio_description_verbosity: default_audio_description_verbosity(),
+            audio_description_user_prompt: String::new(),
             audio_description_extended_pauses: false,
             audio_description_allow_nonverbal_vocals: true,
             audio_description_allow_dialogue_overlap: false,
@@ -1401,6 +1416,7 @@ struct UiStrings {
     audiobook_conversion_failed: String,
     audiobook_file_not_saved: String,
     audiobook_conversion_error: String,
+    audiobook_empty_passages: String,
     conversion_error_title: String,
     audiobook_saved_ok: String,
     save_completed_title: String,
@@ -1498,6 +1514,7 @@ struct UiStrings {
     routes_route_name: String,
     rai_luce_code_label: String,
     auto_media_bookmark_label: String,
+    online_video_label: String,
     disable_blank_line_pauses_label: String,
     auto_check_updates_label: String,
     rai_missing_code_title: String,
@@ -2912,6 +2929,21 @@ fn localized_no_label() -> &'static str {
         "de" => "Nein",
         _ => "No",
     }
+}
+
+fn ask_about_empty_passages(parent: &Dialog, passages: &edge_tts_support::EmptyPassages) {
+    let ui = current_ui_strings();
+    let mut parts = passages.voice.splitn(3, '-');
+    let language = parts.next().unwrap_or_default();
+    let region = parts.next().unwrap_or_default();
+    let name = parts.next().unwrap_or_default().trim_end_matches("MultilingualNeural");
+    let message = ui
+        .audiobook_empty_passages
+        .replace("{voice}", &format!("{name} ({language}-{region})"));
+    let dialog = MessageDialog::builder(parent, &message, &ui.create_audiobook_title)
+        .with_style(MessageDialogStyle::YesNo | MessageDialogStyle::IconQuestion)
+        .build();
+    passages.answer(dialog.show_modal() == ID_YES);
 }
 
 fn ask_yes_no_dialog(parent: &impl WxWidget, title: &str, message: &str) -> bool {
@@ -10243,6 +10275,8 @@ fn normalize_settings_data(settings: &mut Settings) {
     settings
         .youtube_favorites
         .retain(|favorite| !favorite.title.trim().is_empty() && !favorite.url.trim().is_empty());
+    settings.dailyemotion_favorites.retain(|favorite|
+        !favorite.title.trim().is_empty() && dailyemotion_url(&favorite.url));
     settings
         .tv_favorites
         .retain(|favorite| !favorite.name.trim().is_empty());
@@ -14647,6 +14681,12 @@ fn open_settings_dialog(
         5,
     );
 
+    let online_video = CheckBox::builder(&panel)
+        .with_label(&ui.online_video_label)
+        .build();
+    online_video.set_value(settings_before.show_video_during_playback);
+    root.add(&online_video, 0,
+        SizerFlag::Expand | SizerFlag::Left | SizerFlag::Right | SizerFlag::Top, 5);
     let prefer_raiplay_audio_description_checkbox = CheckBox::builder(&panel)
         .with_label(&ui.prefer_raiplay_audio_description_label)
         .build();
@@ -15167,6 +15207,7 @@ fn open_settings_dialog(
             updated.rai_luce_code = rai_code_ctrl.get_value().trim().to_string();
         }
         updated.auto_media_bookmark = auto_media_bookmark_checkbox.get_value();
+        updated.show_video_during_playback = online_video.get_value();
         updated.prefer_raiplay_audio_description =
             prefer_raiplay_audio_description_checkbox.get_value();
         updated.group_tools_menu_by_category = group_tools_menu_by_category_checkbox.get_value();
@@ -15199,6 +15240,7 @@ fn open_settings_dialog(
             || settings_before.announce_media_duration_on_seek
                 != updated.announce_media_duration_on_seek
             || settings_before.auto_media_bookmark != updated.auto_media_bookmark
+            || settings_before.show_video_during_playback != updated.show_video_during_playback
             || settings_before.prefer_raiplay_audio_description
                 != updated.prefer_raiplay_audio_description
             || settings_before.group_tools_menu_by_category
@@ -19844,6 +19886,7 @@ fn youtube_result_display_label(result: &YoutubeSearchResult, ui: &UiStrings) ->
 
 #[derive(Clone)]
 struct YoutubeSearchContext {
+    pending: Vec<YoutubeSearchResult>,
     search_type: u8,
     query: String,
     page: usize,
@@ -19865,7 +19908,11 @@ enum YoutubeContinuationEndpoint {
     Browse,
 }
 
-fn youtube_result_dedup_key(url: &str) -> String {
+fn youtube_result_dedup_key(result: &YoutubeSearchResult) -> String {
+    let url = &result.url;
+    if !result.is_collection && let Some(watch) = youtube_playback::direct_watch_url(url, false) {
+        return watch;
+    }
     Url::parse(url.trim())
         .map(|mut parsed| {
             parsed.set_fragment(None);
@@ -19873,7 +19920,7 @@ fn youtube_result_dedup_key(url: &str) -> String {
             if value.ends_with('/') {
                 value.pop();
             }
-            value.to_ascii_lowercase()
+            value
         })
         .unwrap_or_else(|_| url.trim().trim_end_matches('/').to_ascii_lowercase())
 }
@@ -19881,7 +19928,7 @@ fn youtube_result_dedup_key(url: &str) -> String {
 fn youtube_seen_urls(results: &[YoutubeSearchResult]) -> HashSet<String> {
     results
         .iter()
-        .map(|result| youtube_result_dedup_key(&result.url))
+        .map(|result| youtube_result_dedup_key(result))
         .collect()
 }
 
@@ -19893,7 +19940,7 @@ fn youtube_filter_seen_results(
     let mut seen_urls = seen_urls.clone();
     let results = results
         .into_iter()
-        .filter(|result| seen_urls.insert(youtube_result_dedup_key(&result.url)))
+        .filter(|result| seen_urls.insert(youtube_result_dedup_key(result)))
         .collect();
     let context = context.map(|mut context| {
         context.seen_urls = seen_urls;
@@ -20981,11 +21028,13 @@ const YOUTUBE_SEARCH_LIMIT: usize = 15;
 const YOUTUBE_DIRECT_CLIENT_VERSION: &str = "2.20240401.00.00";
 
 fn youtube_direct_client() -> Result<reqwest::blocking::Client, String> {
-    reqwest::blocking::Client::builder()
+    static HTTP: std::sync::OnceLock<Result<reqwest::blocking::Client, String>> = std::sync::OnceLock::new();
+    HTTP.get_or_init(|| reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(15))
         .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
         .build()
-        .map_err(|err| format!("client YouTube non disponibile: {err}"))
+        .map_err(|err| format!("client YouTube non disponibile: {err}"))).clone()
 }
 
 fn youtube_direct_fetch_page(url: &str) -> Result<String, String> {
@@ -21178,6 +21227,9 @@ fn external_media_title(url: &str) -> Result<String, String> {
 }
 
 fn youtube_result_title_for_save(result: &YoutubeSearchResult) -> String {
+    if result.title == result.url && let Some(id) = dailyemotion::video_id(&result.url) {
+        return format!("DailyEmotion {id}");
+    }
     if direct_external_media_url(&result.url).is_some() && result.title == result.url {
         external_media_title(&result.url).unwrap_or_else(|_| result.title.clone())
     } else {
@@ -21213,7 +21265,7 @@ fn youtube_collect_direct_results(
     match value {
         serde_json::Value::Object(map) => {
             if include_videos
-                && let Some(renderer) = map.get("videoRenderer")
+                && let Some(renderer) = map.get("videoRenderer").or_else(|| map.get("playlistVideoRenderer")).or_else(|| map.get("gridVideoRenderer"))
                 && let Some(video_id) = renderer.get("videoId").and_then(|v| v.as_str())
                 && let Some(title) = renderer.get("title").and_then(youtube_text_value)
             {
@@ -21258,7 +21310,9 @@ fn youtube_collect_direct_results(
             if include_collections
                 && let Some(renderer) = map.get("channelRenderer")
                 && let Some(title) = renderer.get("title").and_then(youtube_text_value)
-                && let Some(url) = youtube_renderer_url(renderer, None)
+                && let Some(url) = renderer["channelId"].as_str()
+                    .map(|id| format!("https://www.youtube.com/channel/{id}"))
+                    .or_else(|| youtube_renderer_url(renderer, None))
                 && seen.insert(url.clone())
             {
                 results.push(YoutubeSearchResult {
@@ -21285,6 +21339,16 @@ fn youtube_collect_direct_results(
                         is_collection: true,
                         duration: None,
                     });
+                }
+            }
+            if include_collections && let Some(renderer) = map.get("lockupViewModel")
+                && renderer["contentType"] == "LOCKUP_CONTENT_TYPE_CHANNEL"
+                && let Some(id) = renderer["contentId"].as_str()
+                && let Some(title) = renderer["metadata"]["lockupMetadataViewModel"]["title"]["content"].as_str()
+            {
+                let url = format!("https://www.youtube.com/channel/{id}");
+                if seen.insert(url.clone()) {
+                    results.push(YoutubeSearchResult { title: title.to_owned(), url, is_collection: true, duration: None });
                 }
             }
             if include_collections && let Some(renderer) = map.get("lockupViewModel")
@@ -21364,6 +21428,7 @@ fn youtube_direct_context(
     seen_urls: HashSet<String>,
 ) -> Option<YoutubeSearchContext> {
     token.map(|token| YoutubeSearchContext {
+        pending: Vec::new(),
         search_type: 0,
         query,
         page,
@@ -21392,7 +21457,14 @@ fn youtube_parse_direct_page(args: YoutubeParseArgs) -> YoutubeResultsPayload {
     let query = args.query;
     let page = args.page;
     let endpoint = args.endpoint;
-    let value = args.value;
+    let value = if matches!(endpoint, YoutubeContinuationEndpoint::Browse) {
+        // Ignore sidebars, recommendations and unselected channel tabs.
+        args.value.pointer("/contents/twoColumnBrowseResultsRenderer/tabs")
+            .and_then(|tabs| tabs.as_array())
+            .and_then(|tabs| tabs.iter().find(|t| t["tabRenderer"]["selected"] == true))
+            .and_then(|tab| tab.pointer("/tabRenderer/content"))
+            .unwrap_or(args.value)
+    } else { args.value };
     let api_key = args.api_key;
     let client_version = args.client_version;
     let include_collections = args.include_collections;
@@ -21406,11 +21478,9 @@ fn youtube_parse_direct_page(args: YoutubeParseArgs) -> YoutubeResultsPayload {
         &mut results,
         &mut seen,
     );
-    results.truncate(if include_collections {
-        YOUTUBE_SEARCH_LIMIT
-    } else {
-        50
-    });
+    // Browse continuations refer to the end of the server response.
+    // Keep every unique episode until it has actually been displayed.
+    if include_collections { results.truncate(YOUTUBE_SEARCH_LIMIT); }
     if include_collections {
         results.sort_by_key(|result| !result.is_collection);
     }
@@ -21427,31 +21497,56 @@ fn youtube_parse_direct_page(args: YoutubeParseArgs) -> YoutubeResultsPayload {
 }
 
 fn youtube_direct_search(query: &str, search_type: u8) -> Result<YoutubeResultsPayload, String> {
+    let parse = |mut value: serde_json::Value, api_key, client_version| {
+        youtube_search_types::filter(&mut value, search_type);
+        let (results, mut context) = youtube_parse_direct_page(YoutubeParseArgs {
+            query: query.to_string(),
+            page: 0,
+            endpoint: YoutubeContinuationEndpoint::Search,
+            value: &value,
+            api_key,
+            client_version,
+            include_collections: true,
+            include_videos: true,
+        });
+        if let Some(context) = &mut context { context.search_type = search_type; }
+        (results, context)
+    };
+    let params = youtube_search_types::params(search_type);
+    if let Ok(value) = direct_catalog::post(false, "search",
+        serde_json::json!({"query":query,"params":params}), &Settings::load().ui_language)
+    {
+        let page = parse(value, String::new(), String::new());
+        if !page.0.is_empty() { return Ok(page); }
+    }
     let encoded_query = percent_encode(query);
-    let url = format!("https://www.youtube.com/results?search_query={encoded_query}&hl=it&gl=IT&sp={}", percent_encode(youtube_search_types::params(search_type)));
+    let url = format!("https://www.youtube.com/results?search_query={encoded_query}&hl=it&gl=IT&sp={}", percent_encode(params));
     let html = youtube_direct_fetch_page(&url)?;
-    let mut value = youtube_extract_initial_data(&html)?;
-    youtube_search_types::filter(&mut value, search_type);
+    let value = youtube_extract_initial_data(&html)?;
     let api_key = youtube_extract_quoted_config(&html, "INNERTUBE_API_KEY")
         .ok_or_else(|| "Chiave API YouTube non trovata.".to_string())?;
     let client_version = youtube_extract_quoted_config(&html, "INNERTUBE_CLIENT_VERSION")
         .unwrap_or_else(|| YOUTUBE_DIRECT_CLIENT_VERSION.to_string());
-    let (results, mut context) = youtube_parse_direct_page(YoutubeParseArgs {
-        query: query.to_string(),
-        page: 0,
-        endpoint: YoutubeContinuationEndpoint::Search,
-        value: &value,
-        api_key,
-        client_version,
-        include_collections: true,
-        include_videos: true,
-    });
-    if let Some(context) = &mut context { context.search_type = search_type; }
-    Ok((results, context))
+    Ok(parse(value, api_key, client_version))
 }
 
 fn youtube_direct_collection(url: &str) -> Result<YoutubeResultsPayload, String> {
     let url = youtube_collection_videos_url(url);
+    if let Some(value) = direct_catalog::browse_collection(&url, &Settings::load().ui_language) {
+        let page = youtube_parse_direct_page(YoutubeParseArgs {
+            query: url.clone(),
+            page: 0,
+            endpoint: YoutubeContinuationEndpoint::Browse,
+            value: &value,
+            api_key: String::new(),
+            client_version: String::new(),
+            include_collections: false,
+            include_videos: true,
+        });
+        if !page.0.is_empty() {
+            return Ok(page);
+        }
+    }
     let html = youtube_direct_fetch_page(&url)?;
     let value = youtube_extract_initial_data(&html)?;
     let api_key = youtube_extract_quoted_config(&html, "INNERTUBE_API_KEY")
@@ -21486,25 +21581,33 @@ fn youtube_direct_next_page(
         percent_encode(&continuation.api_key)
     );
     append_podcast_log(&format!("youtube.direct.continuation endpoint={endpoint}"));
-    let mut response = youtube_direct_client()?
-        .post(url)
-        .json(&serde_json::json!({
-            "context": {
-                "client": {
-                    "clientName": "WEB",
-                    "clientVersion": continuation.client_version.as_str(),
-                    "hl": "it",
-                    "gl": "IT"
-                }
-            },
-            "continuation": continuation.token.as_str()
-        }))
-        .send()
-        .map_err(|err| format!("richiesta altri risultati YouTube fallita: {err}"))?
-        .error_for_status()
-        .map_err(|err| format!("risposta altri risultati YouTube non valida: {err}"))?
-        .json::<serde_json::Value>()
-        .map_err(|err| format!("lettura altri risultati YouTube fallita: {err}"))?;
+    let mut response = if continuation.client_version.is_empty() {
+        direct_catalog::post(false, endpoint, serde_json::json!({"continuation":continuation.token}), &Settings::load().ui_language)?
+    } else {
+        let client = youtube_direct_client()?;
+        let fetch = || client
+            .post(&url)
+            .json(&serde_json::json!({
+                "context": {
+                    "client": {
+                        "clientName": "WEB",
+                        "clientVersion": continuation.client_version.as_str(),
+                        "hl": "it",
+                        "gl": "IT"
+                    }
+                },
+                "continuation": continuation.token.as_str()
+            }))
+            .timeout(Duration::from_secs(8))
+            .send();
+        fetch()
+            .or_else(|err| if err.is_timeout() || err.is_connect() { fetch() } else { Err(err) })
+            .map_err(|err| format!("richiesta altri risultati YouTube fallita: {}",err.without_url()))?
+            .error_for_status()
+            .map_err(|err| format!("risposta altri risultati YouTube non valida: {}",err.without_url()))?
+            .json::<serde_json::Value>()
+            .map_err(|err| format!("lettura altri risultati YouTube fallita: {}",err.without_url()))?
+    };
     let include_collections = matches!(continuation.endpoint, YoutubeContinuationEndpoint::Search);
     youtube_search_types::filter(&mut response, context.search_type);
     let (results, mut next_context) = youtube_parse_direct_page(YoutubeParseArgs {
@@ -21517,16 +21620,145 @@ fn youtube_direct_next_page(
         include_collections,
         include_videos: true,
     });
-    if let Some(next) = &mut next_context { next.search_type = context.search_type; }
+    if let Some(next) = &mut next_context {
+        next.search_type = context.search_type;
+    }
     let payload = youtube_filter_seen_results(results, next_context, &context.seen_urls);
-    if payload.0.is_empty() {
+    if payload.0.is_empty() && include_collections {
         Err("Nessun altro risultato nuovo.".to_string())
     } else {
         Ok(payload)
     }
 }
 
+// SonarTube uses search type indices 0..=5. DailyEmotion shares the results dialog.
+const DAILY_VIDEOS: u8 = 6;
+const DAILY_CHANNELS: u8 = 7;
+
+fn dailyemotion_url(url: &str) -> bool {
+    dailyemotion::video_id(url).is_some() || dailyemotion::channel_id(url).is_some()
+}
+
+fn online_favorites(settings: &mut Settings, daily: bool) -> &mut Vec<YoutubeFavorite> {
+    if daily {
+        &mut settings.dailyemotion_favorites
+    } else {
+        &mut settings.youtube_favorites
+    }
+}
+
+fn direct_video_result(url: &str) -> YoutubeResultsPayload {
+    (
+        vec![YoutubeSearchResult {
+            title: url.to_owned(),
+            url: url.to_owned(),
+            is_collection: false,
+            duration: None,
+        }],
+        None,
+    )
+}
+
+fn dailyemotion_page(
+    query: &str,
+    search_type: u8,
+    page: usize,
+    seen: &HashSet<String>,
+) -> Result<YoutubeResultsPayload, String> {
+    if dailyemotion::video_id(query).is_some() {
+        return Ok(direct_video_result(query));
+    }
+    let (rows, more) = dailyemotion::page(query, search_type == DAILY_CHANNELS, page)?;
+    let results = rows
+        .into_iter()
+        .filter_map(|row| {
+            let url = row["url"].as_str()?.to_owned();
+            let name = row["title"].as_str().unwrap_or(&url);
+            let title = match row["channel"].as_str() {
+                Some(channel) if !channel.is_empty() => format!("{name} · {channel}"),
+                _ => name.to_owned(),
+            };
+            Some(YoutubeSearchResult {
+                title,
+                url,
+                is_collection: row["kind"] == "channel",
+                duration: youtube_duration_from_json(&row),
+            })
+        })
+        .collect();
+    let next = more.then(|| YoutubeSearchContext {
+        pending: Vec::new(),
+        query: query.to_owned(),
+        search_type,
+        page,
+        continuation: None,
+        seen_urls: HashSet::new(),
+    });
+    Ok(youtube_filter_seen_results(results, next, seen))
+}
+
+const YOUTUBE_COLLECTION_SIZE: usize = 20;
+const YOUTUBE_COLLECTION: u8 = 8;
+
+fn youtube_collection_page(
+    query: &str,
+    mut rows: Vec<YoutubeSearchResult>,
+    mut next: Option<YoutubeSearchContext>,
+) -> Result<YoutubeResultsPayload, String> {
+    // A continuation can repeat items. Only visible, unique videos fill slots.
+    for _ in 0..3 {
+        if rows.len() >= YOUTUBE_COLLECTION_SIZE {
+            break;
+        }
+        let Some(context) = next.as_ref().filter(|c| c.continuation.is_some()) else {
+            break;
+        };
+        match youtube_direct_next_page(context) {
+            Ok((more, rest)) => {
+                rows.extend(more);
+                next = rest;
+            }
+            Err(_) if !rows.is_empty() => break,
+            Err(error) => return Err(error),
+        }
+    }
+    if rows.len() > YOUTUBE_COLLECTION_SIZE {
+        let ctx = next.get_or_insert_with(|| YoutubeSearchContext {
+            pending: Vec::new(),
+            search_type: YOUTUBE_COLLECTION,
+            query: query.to_owned(),
+            page: 0,
+            continuation: None,
+            seen_urls: HashSet::new(),
+        });
+        ctx.pending = rows.split_off(YOUTUBE_COLLECTION_SIZE);
+    }
+    Ok((rows, next))
+}
+
 fn youtube_next_page(context: &YoutubeSearchContext) -> Result<YoutubeResultsPayload, String> {
+    if matches!(context.search_type, DAILY_VIDEOS | DAILY_CHANNELS) {
+        return dailyemotion_page(
+            &context.query,
+            context.search_type,
+            context.page + 1,
+            &context.seen_urls,
+        );
+    }
+    if !context.pending.is_empty()
+        || context
+            .continuation
+            .as_ref()
+            .is_some_and(|c| matches!(c.endpoint, YoutubeContinuationEndpoint::Browse))
+    {
+        let mut next = context.clone();
+        let pending = std::mem::take(&mut next.pending);
+        return youtube_collection_page(
+            &context.query,
+            pending,
+            next.continuation.is_some().then_some(next),
+        );
+    }
     if context.continuation.is_some() {
         return youtube_direct_next_page(context);
     }
@@ -21538,6 +21770,7 @@ fn youtube_next_page(context: &YoutubeSearchContext) -> Result<YoutubeResultsPay
         let payload = youtube_filter_seen_results(
             results,
             Some(YoutubeSearchContext {
+                pending: Vec::new(),
                 search_type: context.search_type,
                 query: context.query.clone(),
                 page: next_page,
@@ -21559,6 +21792,19 @@ fn youtube_search(query: &str) -> Result<YoutubeResultsPayload, String> {
     youtube_search_with_type(query, 0)
 }
 fn youtube_search_with_type(query: &str, search_type: u8) -> Result<YoutubeResultsPayload, String> {
+    if matches!(search_type, DAILY_VIDEOS | DAILY_CHANNELS) || dailyemotion_url(query) {
+        return dailyemotion_page(query, search_type.max(DAILY_VIDEOS), 0, &HashSet::new());
+    }
+    if is_youtube_url(query) {
+        if query.contains("list=") || Url::parse(query).ok().is_some_and(|url| {
+            ["/@", "/c/", "/channel/", "/user/"].iter().any(|prefix| url.path().starts_with(prefix))
+        }) {
+            return youtube_collection_entries(query);
+        }
+        if let Some(watch) = youtube_playback::direct_watch_url(query, false) {
+            return Ok(direct_video_result(&watch));
+        }
+    }
     let search_type = if is_youtube_url(query) { 0 } else { search_type.min(5) };
     if let Some(url) = direct_external_media_url(query) {
         let (title, duration) =
@@ -21580,6 +21826,7 @@ fn youtube_search_with_type(query: &str, search_type: u8) -> Result<YoutubeResul
             (
                 results,
                 Some(YoutubeSearchContext {
+                    pending: Vec::new(),
                     search_type,
                     query: query.to_string(),
                     page: 0,
@@ -21594,6 +21841,7 @@ fn youtube_search_with_type(query: &str, search_type: u8) -> Result<YoutubeResul
             (
                 results,
                 Some(YoutubeSearchContext {
+                    pending: Vec::new(),
                     search_type,
                     query: query.to_string(),
                     page: 0,
@@ -21734,21 +21982,24 @@ fn youtube_collection_videos_url(url: &str) -> String {
 }
 
 fn youtube_collection_entries(url: &str) -> Result<YoutubeResultsPayload, String> {
+    if dailyemotion_url(url) {
+        return dailyemotion_page(url, DAILY_VIDEOS, 0, &HashSet::new());
+    }
     // Like Windows, keep mix navigation on yt-dlp and preserve its seed video.
     // A watch page's recommendations are not the mix's playlist entries.
     if Url::parse(url).ok().is_some_and(|url| {
         url.query_pairs()
             .any(|(key, value)| key == "list" && value.starts_with("RD"))
     }) {
-        return youtube_collection_entries_ytdlp(url).map(|results| (results, None));
+        return youtube_collection_entries_ytdlp(url);
     }
     match youtube_direct_collection(url) {
-        Ok((results, context)) if !results.is_empty() => Ok((results, context)),
-        Ok(_) | Err(_) => youtube_collection_entries_ytdlp(url).map(|results| (results, None)),
+        Ok((results, context)) if !results.is_empty() => youtube_collection_page(url, results, context),
+        Ok(_) | Err(_) => youtube_collection_entries_ytdlp(url),
     }
 }
 
-fn youtube_collection_entries_ytdlp(url: &str) -> Result<Vec<YoutubeSearchResult>, String> {
+fn youtube_collection_entries_ytdlp(url: &str) -> Result<YoutubeResultsPayload, String> {
     let ytdlp = ytdlp_executable_path();
     let url = youtube_collection_videos_url(url);
     ytdlp_log_path_state("collection", &ytdlp);
@@ -21762,7 +22013,7 @@ fn youtube_collection_entries_ytdlp(url: &str) -> Result<Vec<YoutubeSearchResult
         "--flat-playlist",
         "--dump-single-json",
         "--playlist-end",
-        "50",
+        "100",
         &url,
     ]);
     ytdlp_log_command_state("collection", &ytdlp, &command);
@@ -21781,7 +22032,7 @@ fn youtube_collection_entries_ytdlp(url: &str) -> Result<Vec<YoutubeSearchResult
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    Ok(entries
+    let results = entries
         .into_iter()
         .filter_map(|entry| {
             let title = entry
@@ -21806,14 +22057,15 @@ fn youtube_collection_entries_ytdlp(url: &str) -> Result<Vec<YoutubeSearchResult
                 })
             }
         })
-        .collect())
+        .collect();
+    let (unique, _) = youtube_filter_seen_results(results, None, &HashSet::new());
+    youtube_collection_page(&url, unique, None)
 }
 
 const YOUTUBE_MPV_STREAM_FORMAT: &str = "18/best[height<=360][ext=mp4]/best[height<=480]/best";
 const YOUTUBE_SAVE_FORMATS: &[&str] = &[
     "mp3", "mp4", "avi", "mov", "mkv", "wav", "aiff", "m4a", "m4b", "flac",
 ];
-const YOUTUBE_PLAYER_EXTRACTOR_ARGS: &str = "youtube:player_client=android";
 const YOUTUBE_OPEN_CANCELLED: &str = "__SONARPAD_YOUTUBE_OPEN_CANCELLED__";
 const YTDLP_SOCKET_TIMEOUT_SECS: &str = "10";
 const YTDLP_PROGRESS_TEMPLATE_PREFIX: &str = "SONARPAD_PROGRESS";
@@ -21839,12 +22091,16 @@ fn configure_youtube_mpv_command_with_input(
     url: &str,
     title: &str,
     ipc_path: Option<&Path>,
-    direct: Option<&str>,
+    direct: Option<&youtube_playback::Media>,
 ) -> Result<(), String> {
     let mpv_executable =
         podcast_player::bundled_mpv_executable_path().unwrap_or_else(|| PathBuf::from("mpv"));
-    let ytdlp = ytdlp_executable_path();
-    let allow_bookmarks = media_bookmarks_enabled();
+    let settings = Settings::load();
+    let allow_bookmarks = settings.auto_media_bookmark;
+    let daily = dailyemotion::video_id(url).is_some();
+    let watch = youtube_playback::direct_watch_url(url, false);
+    let online = watch.is_some() || daily;
+    let audio_only = online && !settings.show_video_during_playback;
     let mpv_config_dir = prepare_mpv_runtime_dirs(allow_bookmarks)?;
     let mpv_input_conf = bundled_mpv_input_conf_path();
     let accessibility_script = write_mpv_accessibility_script(&mpv_config_dir, title, None)?;
@@ -21859,7 +22115,9 @@ fn configure_youtube_mpv_command_with_input(
         command.current_dir(parent_dir);
     }
     command
-        .arg(direct.unwrap_or(url))
+        // The stable page URL is the watch-later key. The Lua on_load hook
+        // supplies the expiring stream URL only to the demuxer.
+        .arg(if online && allow_bookmarks { url } else { direct.map_or(url, |media| &media.primary) })
         .arg(format!("--config-dir={}", mpv_config_dir.display()))
         .arg(format!("--input-conf={}", mpv_input_conf.display()))
         .arg("--force-window=yes")
@@ -21868,35 +22126,58 @@ fn configure_youtube_mpv_command_with_input(
         .arg("--osc=yes")
         .arg("--input-default-bindings=yes")
         .arg("--volume-max=300")
-        // Parità Windows: il flusso YouTube è aperto come vero video, con audio auto.
         .arg("--aid=auto")
         .arg("--audio-channels=stereo");
-    if direct.is_some() {
+    if let Some(media) = direct {
         command.arg("--ytdl=no");
+        if let Some(audio) = &media.audio {
+            command.arg(format!("--audio-file={audio}"));
+        }
+    }
+    if audio_only {
+        command.arg("--vid=no");
     }
     if is_youtube_url(url) {
-        command.arg(format!("--ytdl-format={YOUTUBE_MPV_STREAM_FORMAT}"));
+        command.arg(format!("--ytdl-format={}", if audio_only { "bestaudio/best" } else { YOUTUBE_MPV_STREAM_FORMAT }));
     }
     if let Some(ipc_path) = ipc_path {
         command.arg(format!("--input-ipc-server={}", ipc_path.display()));
     }
     attach_mpv_accessibility_script(command, &accessibility_script);
-    if let Some(watch) = youtube_playback::direct_watch_url(url, false) {
+    if online {
         let script = mpv_config_dir.join("sonarpad-youtube-recovery.lua");
         std::fs::write(&script, include_str!("youtube_recovery.lua")).map_err(|e| e.to_string())?;
-        command.arg(format!("--script={}", script.display()))
-            .arg(format!("--script-opts-append=sonarpad-youtube-recovery-url={watch}"));
+        command.arg(format!("--script={}", script.display()));
+        if let Some(watch) = watch {
+            command.arg(format!("--script-opts-append=sonarpad-youtube-recovery-url={watch}"));
+        }
+        if allow_bookmarks && let Some(media) = direct {
+            // Encode separators inside signed query strings for mpv's option parser.
+            command.arg(format!("--script-opts-append=sonarpad-youtube-recovery-source={}", hex::encode(&media.primary)));
+        }
+        if audio_only {
+            command.arg("--script-opts-append=sonarpad-youtube-recovery-audio=yes");
+        }
     }
 
-    if ytdlp.exists() {
+    // Direct playback needs no extractor installation or version probe.
+    let ytdlp = if direct.is_none() {
+        Some(ytdlp_executable_path())
+    } else {
+        #[cfg(target_os = "macos")]
+        { std::env::current_exe().ok().and_then(|exe| bundled_ytdlp_candidate(&exe)) }
+        #[cfg(not(target_os = "macos"))]
+        { None }
+    };
+    if let Some(ytdlp) = ytdlp.filter(|p| p.exists()) {
         command.arg(format!(
             "--script-opts-append=ytdl_hook-ytdl_path={}",
             ytdlp.to_string_lossy()
         ));
-        let raw_options = format!("extractor-args={YOUTUBE_PLAYER_EXTRACTOR_ARGS}");
+        let raw_options = String::new();
         #[cfg(target_os = "macos")]
         let raw_options = bundled_deno_candidate(&ytdlp)
-            .map(|deno| format!("{raw_options},js-runtimes=deno:{}", deno.display()))
+            .map(|deno| format!("js-runtimes=deno:{}", deno.display()))
             .unwrap_or(raw_options);
         command.arg(format!("--ytdl-raw-options={raw_options}"));
     }
@@ -21930,13 +22211,13 @@ fn spawn_youtube_mpv_with_input(
     url: &str,
     title: &str,
     ipc_path: Option<&Path>,
-    direct: Option<&str>,
+    direct: Option<&youtube_playback::Media>,
 ) -> Result<std::process::Child, String> {
     spawn_youtube_mpv_with_mode(url, title, ipc_path, direct, false)
 }
 
 fn spawn_youtube_mpv_with_mode(
-    url: &str, title: &str, ipc_path: Option<&Path>, direct: Option<&str>, hls: bool,
+    url: &str, title: &str, ipc_path: Option<&Path>, direct: Option<&youtube_playback::Media>, hls: bool,
 ) -> Result<std::process::Child, String> {
     let mpv_executable =
         podcast_player::bundled_mpv_executable_path().unwrap_or_else(|| PathBuf::from("mpv"));
@@ -21948,8 +22229,7 @@ fn spawn_youtube_mpv_with_mode(
     }
     if hls {
         command.arg("--ytdl=yes")
-            .arg(format!("--ytdl-format={}", youtube_playback::HLS_FORMAT));
-        // Drop the forced Android client, but preserve the bundled JS runtime.
+            .arg(format!("--ytdl-format={}", if Settings::load().show_video_during_playback { youtube_playback::HLS_FORMAT } else { "bestaudio[protocol^=m3u8]/best[protocol^=m3u8]" }));
         let raw_options = String::new();
         #[cfg(target_os = "macos")]
         let raw_options = bundled_deno_candidate(&ytdlp_executable_path())
@@ -21992,6 +22272,7 @@ fn wait_for_youtube_mpv_start(
     child: &mut std::process::Child,
     ipc_path: &Path,
     cancel_requested: &AtomicBool,
+    direct: Option<&youtube_playback::Media>,
 ) -> Result<(), String> {
     use std::os::unix::net::UnixStream;
 
@@ -22029,8 +22310,12 @@ fn wait_for_youtube_mpv_start(
     stream.write_all(b"{\"command\":[\"request_log_messages\",\"v\"]}\n")
         .map_err(|err| err.to_string())?;
     let mut media_error = None;
+    // Playback may already have started by the time the IPC socket connects.
+    stream.write_all(b"{\"command\":[\"observe_property\",1,\"audio-params\"]}\n")
+        .map_err(|e| e.to_string())?;
+    let mut audio_ready = false;
     let mut restarted_at: Option<Instant> = None;
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(if direct.is_some() { 12 } else { 60 });
     let mut pending = Vec::new();
     let mut buffer = [0_u8; 4096];
     while Instant::now() < deadline {
@@ -22050,6 +22335,12 @@ fn wait_for_youtube_mpv_start(
                         continue;
                     };
                     match event.get("event").and_then(serde_json::Value::as_str) {
+                        Some("property-change") if event["name"] == "audio-params" => {
+                            audio_ready = event["data"].is_object();
+                            if audio_ready {
+                                restarted_at.get_or_insert_with(Instant::now);
+                            }
+                        }
                         Some("file-loaded") => {
                             append_podcast_log("youtube.mpv.file_loaded");
                         }
@@ -22082,7 +22373,12 @@ fn wait_for_youtube_mpv_start(
             }
         }
         if let Some(error) = media_error { cleanup(); return Err(error); }
-        if restarted_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(500)) {
+        if (audio_ready || direct.is_none()) && restarted_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(200)) {
+            if let Some(media) = direct.filter(|m| m.tracks.len()>1) {
+                let payload = serde_json::to_string(&media.tracks).map_err(|e| e.to_string())?;
+                let message = serde_json::json!({"command":["script-message","sonarpad-audio-tracks",payload]});
+                writeln!(stream, "{message}").map_err(|e| e.to_string())?;
+            }
             stream.write_all(b"{\"command\":[\"script-message\",\"sonarpad-youtube-recovery-ready\"]}\n")
                 .map_err(|err| err.to_string())?;
             cleanup();
@@ -22112,13 +22408,13 @@ fn open_youtube_with_mpv_input(
     url: &str,
     title: &str,
     cancel_requested: &AtomicBool,
-    direct: Option<&str>,
+    direct: Option<&youtube_playback::Media>,
 ) -> Result<(), String> {
     open_youtube_with_mpv_mode(url, title, cancel_requested, direct, false)
 }
 
 fn open_youtube_with_mpv_mode(
-    url: &str, title: &str, cancel_requested: &AtomicBool, direct: Option<&str>, hls: bool,
+    url: &str, title: &str, cancel_requested: &AtomicBool, direct: Option<&youtube_playback::Media>, hls: bool,
 ) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
@@ -22132,7 +22428,7 @@ fn open_youtube_with_mpv_mode(
         } else {
             spawn_youtube_mpv(url, title, Some(&ipc_path))?
         };
-        let result = wait_for_youtube_mpv_start(&mut child, &ipc_path, cancel_requested);
+        let result = wait_for_youtube_mpv_start(&mut child, &ipc_path, cancel_requested, direct);
         if result.is_err() {
             // Finish the failed attempt before starting the next resolver/player.
             let _ = child.kill();
@@ -22157,20 +22453,61 @@ fn open_youtube_with_windows_flow(
     title: &str,
     cancel_requested: Arc<AtomicBool>,
 ) -> Result<(), String> {
+    let video = Settings::load().show_video_during_playback;
+    if let Some(id) = dailyemotion::video_id(url) {
+        if cancel_requested.load(Ordering::SeqCst) {
+            return Err(YOUTUBE_OPEN_CANCELLED.into());
+        }
+        let resolved = dailyemotion::resolve(&id, video, Some(720));
+        if cancel_requested.load(Ordering::SeqCst) {
+            return Err(YOUTUBE_OPEN_CANCELLED.into());
+        }
+        match resolved {
+            Ok(media) => {
+                let label = if title.is_empty() || title == url {
+                    &media.title
+                } else {
+                    title
+                };
+                match open_youtube_with_mpv_input(url, label, &cancel_requested, Some(&media)) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if e == YOUTUBE_OPEN_CANCELLED => return Err(e),
+                    Err(_) => append_podcast_log("dailyemotion.mpv direct playback failed"),
+                }
+            }
+            Err(error) if error == dailyemotion::DELETED => return Err(error),
+            Err(_) => append_podcast_log("dailyemotion.resolve failed"),
+        }
+    }
     youtube_playback::open_with_fallback(
-        url, &cancel_requested, YOUTUBE_OPEN_CANCELLED,
+        url,
+        &cancel_requested,
+        YOUTUBE_OPEN_CANCELLED,
         |source, watch| {
             let started = Instant::now();
             let result = match source {
-                youtube_playback::Source::Internal => sonarmusic::resolve_playback(watch),
-                youtube_playback::Source::Php => youtube_playback::resolve_php(watch, SONARPAD_ROUTE_CLIENT_TOKEN),
+                youtube_playback::Source::Internal => sonarmusic::resolve_playback(watch, video),
+                youtube_playback::Source::Php => {
+                    youtube_playback::resolve_php(watch, SONARPAD_ROUTE_CLIENT_TOKEN)
+                        .map(|s| youtube_playback::Media::from(s.as_str()))
+                }
                 youtube_playback::Source::Ytdlp | youtube_playback::Source::Hls => unreachable!(),
             };
-            append_podcast_log(&format!("youtube.resolve source={source:?} ok={} ms={}", result.is_ok(), started.elapsed().as_millis()));
+            append_podcast_log(&format!(
+                "youtube.resolve source={source:?} ok={} ms={}",
+                result.is_ok(),
+                started.elapsed().as_millis()
+            ));
             result
         },
         |source, direct| {
             let started = Instant::now();
+            let title = direct
+                .filter(|m| {
+                    !m.title.trim().is_empty()
+                        && (title.is_empty() || title == url || is_youtube_url(title))
+                })
+                .map_or(title, |m| m.title.as_str());
             let result = if source == youtube_playback::Source::Hls {
                 open_youtube_with_mpv_mode(url, title, &cancel_requested, None, true)
             } else if direct.is_some() {
@@ -22178,13 +22515,20 @@ fn open_youtube_with_windows_flow(
             } else {
                 open_youtube_with_mpv(url, title, &cancel_requested)
             };
-            append_podcast_log(&format!("youtube.open source={source:?} ok={} ms={}",result.is_ok(),started.elapsed().as_millis()));
+            append_podcast_log(&format!(
+                "youtube.open source={source:?} ok={} ms={}",
+                result.is_ok(),
+                started.elapsed().as_millis()
+            ));
             result
         },
-    ).map_err(|error| {
+    )
+    .map_err(|error| {
         if error == youtube_playback::START_TIMEOUT {
             youtube_playback_failed_message().to_string()
-        } else { error }
+        } else {
+            error
+        }
     })
 }
 
@@ -22208,6 +22552,7 @@ fn find_youtube_temp_download(downloads_dir: &Path, prefix: &str) -> Result<Path
 
 fn prompt_youtube_save_path(
     parent: &Dialog,
+    service: &str,
     title: &str,
     format: &str,
 ) -> Result<Option<PathBuf>, String> {
@@ -22220,7 +22565,7 @@ fn prompt_youtube_save_path(
     let default_file = format!("{}.{}", sanitize_filename(title), extension);
     let wildcard = format!("File (*.{extension})|*.{extension}|Tutti|*.*");
     let dialog = FileDialog::builder(parent)
-        .with_message(&ui.youtube_title)
+        .with_message(service)
         .with_default_file(&default_file)
         .with_wildcard(&localized_file_filter(&wildcard))
         .with_style(FileDialogStyle::Save | FileDialogStyle::OverwritePrompt)
@@ -22268,14 +22613,12 @@ fn save_youtube_mp3_with_ffmpeg(
 
     let mut command = ytdlp_command(ytdlp);
     configure_ytdlp_for_current_macos(&mut command);
-    let audio_format = if is_youtube_url(url) {
-        "18/bestaudio[ext=mp3]/bestaudio/best"
+    let audio_format = if is_youtube_url(url) || dailyemotion::video_id(url).is_some() {
+        "bestaudio[ext=m4a]/bestaudio/best"
     } else {
         "bestaudio[language=ita]/bestaudio/best"
     };
     command
-        .arg("--extractor-args")
-        .arg(YOUTUBE_PLAYER_EXTRACTOR_ARGS)
         .arg("--no-playlist")
         .arg("--socket-timeout")
         .arg(YTDLP_SOCKET_TIMEOUT_SECS)
@@ -22393,8 +22736,6 @@ fn save_youtube_converted_with_ffmpeg(
     let mut command = ytdlp_command(ytdlp);
     configure_ytdlp_for_current_macos(&mut command);
     command
-        .arg("--extractor-args")
-        .arg(YOUTUBE_PLAYER_EXTRACTOR_ARGS)
         .arg("--no-playlist")
         .arg("--socket-timeout")
         .arg(YTDLP_SOCKET_TIMEOUT_SECS)
@@ -22412,14 +22753,16 @@ fn save_youtube_converted_with_ffmpeg(
     }
 
     if audio_only {
-        if is_youtube_url(url) {
+        if is_youtube_url(url) || dailyemotion::video_id(url).is_some() {
             command.args(["-f", "bestaudio[ext=m4a]/bestaudio/best"]);
         } else {
             command.args(["-f", "bestaudio[language=ita]/bestaudio/best"]);
         }
     } else {
         command.arg("--merge-output-format").arg("mp4");
-        if is_youtube_url(url) && quality == "best" {
+        if dailyemotion::video_id(url).is_some() {
+            command.args(["-f", dailyemotion::download_format(quality)]);
+        } else if is_youtube_url(url) && quality == "best" {
             command.args([
                 "-f",
                 "bestvideo[ext=mp4][vcodec^=avc1]+bestaudio[ext=m4a]/best[ext=mp4][vcodec^=avc1]/best[ext=mp4]",
@@ -22481,49 +22824,7 @@ fn save_youtube_converted_with_ffmpeg(
         .arg("-y")
         .arg("-i")
         .arg(downloaded_path.to_string_lossy().to_string());
-    match format {
-        "wav" => {
-            ffmpeg_command.args(["-vn", "-c:a", "pcm_s16le", "-f", "wav"]);
-        }
-        "aiff" => {
-            ffmpeg_command.args(["-vn", "-c:a", "pcm_s16be", "-f", "aiff"]);
-        }
-        "m4a" | "m4b" => {
-            ffmpeg_command.args(["-vn", "-c:a", "aac", "-b:a", "192k", "-f", "ipod"]);
-        }
-        "flac" => {
-            ffmpeg_command.args(["-vn", "-c:a", "flac", "-f", "flac"]);
-        }
-        "avi" => {
-            ffmpeg_command.args([
-                "-c:v",
-                "mpeg4",
-                "-q:v",
-                "3",
-                "-c:a",
-                "libmp3lame",
-                "-b:a",
-                "192k",
-                "-f",
-                "avi",
-            ]);
-        }
-        "mov" => {
-            ffmpeg_command.args([
-                "-c:v", "mpeg4", "-q:v", "3", "-c:a", "aac", "-b:a", "192k", "-f",
-                "mov",
-            ]);
-        }
-        "mkv" => {
-            ffmpeg_command.args([
-                "-c:v", "mpeg4", "-q:v", "3", "-c:a", "aac", "-b:a", "192k", "-f",
-                "matroska",
-            ]);
-        }
-        _ => {
-            return Err(format!("Formato YouTube non supportato: {format}"));
-        }
-    }
+    youtube_save_attempt::configure_output(&mut ffmpeg_command, format)?;
     let ffmpeg_output = ffmpeg_command
         .arg(output_path.to_string_lossy().to_string())
         .output()
@@ -22562,14 +22863,66 @@ fn save_youtube_converted_with_ffmpeg(
     }
 }
 
+fn save_resolved_media(
+    media: &youtube_playback::Media,
+    format: &str,
+    output: &Path,
+) -> Result<(), String> {
+    let ffmpeg = ffmpeg_executable_path().ok_or("FFmpeg")?;
+    let temp = output.with_file_name(format!(".sonarpad-{}.{format}", uuid::Uuid::new_v4()));
+    let mut command = Command::new(ffmpeg);
+    youtube_save_attempt::configure_streams(&mut command, media, format)?;
+    command.args(["-progress", "pipe:1"]).arg(&temp);
+    let result = youtube_save_attempt::run(&mut command, Duration::from_secs(60)).and_then(
+        |output_status| {
+            if !output_status.status.success() || std::fs::metadata(&temp)?.len() == 0 {
+                return Err(std::io::Error::other("Incomplete media"));
+            }
+            std::fs::rename(&temp, output)
+        },
+    );
+    if result.is_err() {
+        let _ = std::fs::remove_file(temp);
+    }
+    result.map_err(|e| e.to_string())
+}
+
 fn save_youtube_to_path(
     url: &str,
     format: &str,
     quality: &str,
     output_path: PathBuf,
 ) -> Result<PathBuf, String> {
-    let ytdlp = ytdlp_executable_path();
     let downloads_dir = app_storage_path("downloads");
+    if !YOUTUBE_SAVE_FORMATS.contains(&format) {
+        return Err(format!("Formato YouTube non supportato: {format}"));
+    }
+    std::fs::create_dir_all(&downloads_dir)
+        .map_err(|err| format!("Impossibile creare la cartella download temporanea: {err}"))?;
+    if let Some(parent_dir) = output_path.parent() {
+        std::fs::create_dir_all(parent_dir)
+            .map_err(|err| format!("Impossibile creare la cartella download: {err}"))?;
+    }
+    // Exports are independent of the playback-only video switch.
+    let video = youtube_save_attempt::is_video(format);
+    let height = (quality != "best").then_some(720);
+    let native = if let Some(id) = dailyemotion::video_id(url) {
+        Some(dailyemotion::resolve(&id, video, height))
+    } else {
+        youtube_playback::direct_watch_url(url, false)
+            .map(|watch| sonarmusic::resolve_download(&watch, video, height))
+    };
+    if let Some(result) = native {
+        match result {
+            Ok(media) if save_resolved_media(&media, format, &output_path).is_ok() => {
+                append_podcast_log("media.save direct success");
+                return Ok(output_path);
+            }
+            Err(error) if error == dailyemotion::DELETED || sonarmusic::is_youtube_copyright_block(&error) => return Err(error),
+            _ => append_podcast_log("media.save direct failed, trying yt-dlp"),
+        }
+    }
+    let ytdlp = ytdlp_executable_path();
     ytdlp_log_path_state("save", &ytdlp);
     ytdlp_log_basic_diagnostics("save", &ytdlp);
     ytdlp_log_intel_verbose_probe("save", &ytdlp, url);
@@ -22580,15 +22933,6 @@ fn save_youtube_to_path(
         quality,
         output_path.display()
     ));
-    if !YOUTUBE_SAVE_FORMATS.contains(&format) {
-        return Err(format!("Formato YouTube non supportato: {format}"));
-    }
-    std::fs::create_dir_all(&downloads_dir)
-        .map_err(|err| format!("Impossibile creare la cartella download temporanea: {err}"))?;
-    if let Some(parent_dir) = output_path.parent() {
-        std::fs::create_dir_all(parent_dir)
-            .map_err(|err| format!("Impossibile creare la cartella download: {err}"))?;
-    }
     if format == "mp3" {
         save_youtube_mp3_with_ffmpeg(url, &downloads_dir, &output_path, &ytdlp)?;
         return Ok(output_path);
@@ -22608,9 +22952,6 @@ fn save_youtube_to_path(
     let build_command = |retry: bool| {
         let mut command = ytdlp_command(&ytdlp);
         configure_ytdlp_for_current_macos(&mut command);
-        if !retry {
-            command.args(["--extractor-args", YOUTUBE_PLAYER_EXTRACTOR_ARGS]);
-        }
         command
             .arg("--no-playlist")
             .arg("--socket-timeout")
@@ -22629,7 +22970,9 @@ fn save_youtube_to_path(
                 .arg("--ffmpeg-location")
                 .arg(ffmpeg_path.to_string_lossy().to_string());
         }
-        if retry {
+        if dailyemotion::video_id(url).is_some() {
+            command.args(["-f", dailyemotion::download_format(quality)]);
+        } else if retry {
             let selector = if quality == "best" {
                 "bestvideo[ext=mp4]+bestaudio[ext=m4a]"
             } else {
@@ -22678,7 +23021,7 @@ fn save_youtube_to_path(
     }
     let output = output.map_err(run_error)?;
     ytdlp_log_output("save", output.status, &output.stdout, &output.stderr);
-    if output.status.success() {
+    if output.status.success() && output_path.metadata().is_ok_and(|f| f.is_file() && f.len() > 0) {
         return Ok(output_path);
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -22861,23 +23204,16 @@ fn open_youtube_results_dialog(
     search_context: Option<YoutubeSearchContext>,
     audio_context: &AudioDescriptionLaunchContext,
     auto_open_direct_url: bool,
-) {
-    open_youtube_results_dialog_with_title(parent, settings, results, search_context, audio_context,
-        auto_open_direct_url, &current_ui_strings().youtube_title);
-}
-
-fn open_youtube_results_dialog_with_title(
-    parent: &Dialog,
-    settings: &Arc<Mutex<Settings>>,
-    results: Vec<YoutubeSearchResult>,
-    search_context: Option<YoutubeSearchContext>,
-    audio_context: &AudioDescriptionLaunchContext,
-    auto_open_direct_url: bool,
-    title: &str,
+    title: &'static str,
 ) {
     let ui = current_ui_strings();
+    let daily = results.first().is_some_and(|r| dailyemotion_url(&r.url))
+        || (results.is_empty() && title == "DailyEmotion");
+    let title = if daily { "DailyEmotion" } else { title };
     if results.is_empty() {
-        show_message_subdialog(parent, &ui.youtube_title, &ui.youtube_no_results);
+        let message = if daily { ui.youtube_no_results.replace("YouTube", "DailyMotion") }
+            else { ui.youtube_no_results.clone() };
+        show_message_subdialog(parent, title, &message);
         return;
     }
     let dialog = Dialog::builder(parent, title)
@@ -22887,7 +23223,7 @@ fn open_youtube_results_dialog_with_title(
     let panel = Panel::builder(&dialog).build();
     let root = BoxSizer::builder(Orientation::Vertical).build();
     let favorites = Rc::new(RefCell::new(
-        settings.lock().unwrap().youtube_favorites.clone(),
+        online_favorites(&mut settings.lock().unwrap(), daily).clone(),
     ));
     let favorite_row = BoxSizer::builder(Orientation::Horizontal).build();
     let favorite_label = StaticText::builder(&panel)
@@ -22900,6 +23236,7 @@ fn open_youtube_results_dialog_with_title(
         5,
     );
     let favorite_choice = Choice::builder(&panel).build();
+    favorite_choice.set_accessibility_label(&ui.youtube_favorites_label);
     for favorite in favorites.borrow().iter() {
         favorite_choice.append(&favorite.title);
     }
@@ -22911,7 +23248,7 @@ fn open_youtube_results_dialog_with_title(
     let favorite_buttons = BoxSizer::builder(Orientation::Horizontal).build();
     favorite_buttons.add_spacer(1);
     let favorite_open_button = Button::builder(&panel)
-        .with_label(&ui.youtube_open_channel)
+        .with_label(if daily { &ui.open } else { &ui.youtube_open_channel })
         .build();
     favorite_buttons.add(&favorite_open_button, 0, SizerFlag::All, 5);
     let favorite_remove_button = Button::builder(&panel)
@@ -22925,15 +23262,19 @@ fn open_youtube_results_dialog_with_title(
     favorite_open_button.show(has_favorites);
     favorite_remove_button.show(has_favorites);
     let results_row = BoxSizer::builder(Orientation::Horizontal).build();
+    let results_label = match Settings::load().ui_language.as_str() {
+        "it" => "Risultati", "de" => "Ergebnisse", _ => "Results"
+    };
     results_row.add(
         &StaticText::builder(&panel)
-            .with_label((match Settings::load().ui_language.as_str() { "it" => "Risultati", "de" => "Ergebnisse", _ => "Results" }))
+            .with_label(results_label)
             .build(),
         0,
         SizerFlag::AlignCenterVertical | SizerFlag::All,
         5,
     );
     let choice = Choice::builder(&panel).build();
+    choice.set_accessibility_label(results_label);
     for result in &results {
         choice.append(&youtube_result_display_label(result, &ui));
     }
@@ -22975,6 +23316,7 @@ fn open_youtube_results_dialog_with_title(
         5,
     );
     let format_choice = Choice::builder(&panel).build();
+    format_choice.set_accessibility_label(&ui.youtube_format_label);
     for format in YOUTUBE_SAVE_FORMATS {
         format_choice.append(&format.to_ascii_uppercase());
     }
@@ -22994,6 +23336,7 @@ fn open_youtube_results_dialog_with_title(
         5,
     );
     let quality_choice = Choice::builder(&panel).build();
+    quality_choice.set_accessibility_label(&ui.youtube_quality_label);
     quality_choice.append(&ui.youtube_quality_best);
     quality_choice.append(&ui.youtube_quality_standard);
     quality_choice.set_selection(0);
@@ -23021,7 +23364,7 @@ fn open_youtube_results_dialog_with_title(
     dialog.set_escape_id(ID_CANCEL);
     let results = Rc::new(results);
     favorite_button.show(results.first().is_some_and(|result| {
-        result.is_collection
+        (daily || result.is_collection)
             && !favorites
                 .borrow()
                 .iter()
@@ -23031,6 +23374,7 @@ fn open_youtube_results_dialog_with_title(
         results.first().is_some_and(|result| !result.is_collection),
     );
     transcribe_button.show(results.first().is_some_and(|result| !result.is_collection));
+    save_button.enable(!results[0].is_collection);
     panel.layout();
     dialog.layout();
     let youtube_pending_result =
@@ -23085,17 +23429,19 @@ fn open_youtube_results_dialog_with_title(
             youtube_busy_timer.store(false, Ordering::SeqCst);
             match result {
                 Ok((entries, context)) => {
+                    let direct = daily && entries.len() == 1 && entries[0].url == entries[0].title && !entries[0].is_collection;
                     open_youtube_results_dialog(
                         &dialog_timer,
                         &settings_timer,
                         entries,
                         context,
                         &audio_context_timer,
-                        false,
+                        direct,
+                        title,
                     )
                 }
                 Err(err) => {
-                    show_message_subdialog(&dialog_timer, &current_ui_strings().youtube_title, &err)
+                    show_message_subdialog(&dialog_timer, title, &err)
                 }
             }
         }
@@ -23109,7 +23455,7 @@ fn open_youtube_results_dialog_with_title(
             if let Err(err) = playback_result
                 && err != YOUTUBE_OPEN_CANCELLED
             {
-                show_message_subdialog(&dialog_timer, &current_ui_strings().youtube_title, &err);
+                show_message_subdialog(&dialog_timer, title, &err);
             }
             if return_to_music_results && playback_started {
                 append_podcast_log(
@@ -23129,11 +23475,11 @@ fn open_youtube_results_dialog_with_title(
             match save_result {
                 Ok(path) => show_message_subdialog(
                     &dialog_timer,
-                    &current_ui_strings().youtube_title,
+                    title,
                     &youtube_save_completed_message(&path),
                 ),
                 Err(err) => {
-                    show_message_subdialog(&dialog_timer, &current_ui_strings().youtube_title, &err)
+                    show_message_subdialog(&dialog_timer, title, &err)
                 }
             }
             choice_save_focus_timer.set_focus();
@@ -23149,7 +23495,7 @@ fn open_youtube_results_dialog_with_title(
                     media_transcription::open_dialog_with_input(&dialog_timer, Some(path.path.clone()));
                 }
                 Err(error) => show_message_subdialog(
-                    &dialog_timer, &current_ui_strings().youtube_title, &error,
+                    &dialog_timer, title, &error,
                 ),
             }
             youtube_busy_timer.store(false, Ordering::SeqCst);
@@ -23170,13 +23516,13 @@ fn open_youtube_results_dialog_with_title(
                 Ok(path) => {
                     show_message_subdialog(
                         &dialog_timer,
-                        &current_ui_strings().youtube_title,
+                        title,
                         &youtube_save_completed_message(&path),
                     );
                     audio_context_timer.open_with_input(&dialog_timer, path);
                 }
                 Err(err) => {
-                    show_message_subdialog(&dialog_timer, &current_ui_strings().youtube_title, &err);
+                    show_message_subdialog(&dialog_timer, title, &err);
                 }
             }
             choice_save_focus_timer.set_focus();
@@ -23232,8 +23578,7 @@ fn open_youtube_results_dialog_with_title(
         {
             let mut locked = settings_remove.lock().unwrap();
             let before_cloud_delete = locked.clone();
-            locked
-                .youtube_favorites
+            online_favorites(&mut locked, daily)
                 .retain(|favorite| favorite.url != removed_favorite.url);
             record_explicit_cloud_deletions(&before_cloud_delete, &locked);
             locked.save();
@@ -23255,7 +23600,7 @@ fn open_youtube_results_dialog_with_title(
             .get_selection()
             .and_then(|selection| results_remove_visibility.get(selection as usize))
             .is_some_and(|result| {
-                result.is_collection
+                (daily || result.is_collection)
                     && !favorites_remove
                         .borrow()
                         .iter()
@@ -23271,7 +23616,7 @@ fn open_youtube_results_dialog_with_title(
         };
         show_message_subdialog(
             &dialog_remove,
-            &current_ui_strings().youtube_title,
+            title,
             &message,
         );
     });
@@ -23290,7 +23635,7 @@ fn open_youtube_results_dialog_with_title(
             .and_then(|selection| results_favorite_visibility.get(selection as usize));
         let is_collection = selected_result.is_some_and(|result| result.is_collection);
         let visible = selected_result.is_some_and(|result| {
-            result.is_collection
+            (daily || result.is_collection)
                 && !favorites_visibility
                     .borrow()
                     .iter()
@@ -23305,6 +23650,7 @@ fn open_youtube_results_dialog_with_title(
         let audio_description_visible = selected_result.is_some_and(|result| !result.is_collection);
         create_audio_description_button_visibility.show(audio_description_visible);
         transcribe_button_visibility.show(audio_description_visible);
+        save_button.enable(audio_description_visible);
         panel_favorite_visibility.layout();
         dialog_favorite_visibility.layout();
     });
@@ -23378,6 +23724,7 @@ fn open_youtube_results_dialog_with_title(
     save_button.on_click(move |_| {
         if let Some(sel) = choice_save.get_selection()
             && let Some(result) = results_save.get(sel as usize)
+            && !result.is_collection
         {
             if youtube_busy_save.swap(true, Ordering::SeqCst) {
                 return;
@@ -23393,7 +23740,7 @@ fn open_youtube_results_dialog_with_title(
                 "standard"
             };
             let save_title = youtube_result_title_for_save(result);
-            let output_path = match prompt_youtube_save_path(&dialog_save, &save_title, format) {
+            let output_path = match prompt_youtube_save_path(&dialog_save, title, &save_title, format) {
                 Ok(Some(path)) => path,
                 Ok(None) => {
                     youtube_busy_save.store(false, Ordering::SeqCst);
@@ -23401,7 +23748,7 @@ fn open_youtube_results_dialog_with_title(
                 }
                 Err(err) => {
                     youtube_busy_save.store(false, Ordering::SeqCst);
-                    show_message_subdialog(&dialog_save, &current_ui_strings().youtube_title, &err);
+                    show_message_subdialog(&dialog_save, title, &err);
                     return;
                 }
             };
@@ -23478,7 +23825,7 @@ fn open_youtube_results_dialog_with_title(
             };
             let save_title = youtube_result_title_for_save(result);
             let output_path =
-                match prompt_youtube_save_path(&dialog_audio_description, &save_title, "mp4") {
+                match prompt_youtube_save_path(&dialog_audio_description, title, &save_title, "mp4") {
                     Ok(Some(path)) => path,
                     Ok(None) => {
                         youtube_busy_audio_description.store(false, Ordering::SeqCst);
@@ -23488,7 +23835,7 @@ fn open_youtube_results_dialog_with_title(
                         youtube_busy_audio_description.store(false, Ordering::SeqCst);
                         show_message_subdialog(
                             &dialog_audio_description,
-                            &current_ui_strings().youtube_title,
+                            title,
                             &err,
                         );
                         return;
@@ -23524,15 +23871,14 @@ fn open_youtube_results_dialog_with_title(
     favorite_button.on_click(move |_| {
         if let Some(sel) = choice_favorite.get_selection()
             && let Some(result) = results_favorite.get(sel as usize)
-            && result.is_collection
+            && (daily || result.is_collection)
         {
             let mut locked = settings_favorite.lock().unwrap();
-            if !locked
-                .youtube_favorites
+            if !online_favorites(&mut locked, daily)
                 .iter()
                 .any(|favorite| favorite.url == result.url)
             {
-                locked.youtube_favorites.push(YoutubeFavorite {
+                online_favorites(&mut locked, daily).push(YoutubeFavorite {
                     title: result.title.clone(),
                     url: result.url.clone(),
                 });
@@ -23553,7 +23899,7 @@ fn open_youtube_results_dialog_with_title(
                 dialog_favorite.layout();
                 show_message_subdialog(
                     &dialog_favorite,
-                    &current_ui_strings().youtube_title,
+                    title,
                     (match Settings::load().ui_language.as_str() { "it" => "Canale o playlist aggiunto ai preferiti.", "de" => "Sender oder Playlist zu Favoriten hinzugefügt.", _ => "Channel or playlist added to favorites." }),
                 );
             }
@@ -23623,16 +23969,18 @@ fn open_youtube_dialog(
     settings: &Arc<Mutex<Settings>>,
     audio_context: &AudioDescriptionLaunchContext,
 ) {
-    open_youtube_dialog_ready(parent, settings, audio_context);
+    open_youtube_dialog_ready(parent, settings, audio_context, false);
 }
 
 fn open_youtube_dialog_ready(
     parent: &Frame,
     settings: &Arc<Mutex<Settings>>,
     audio_context: &AudioDescriptionLaunchContext,
+    daily: bool,
 ) {
     let ui = current_ui_strings();
-    let dialog = Dialog::builder(parent, &ui.youtube_title)
+    let title = if daily { "DailyEmotion" } else { &ui.youtube_title };
+    let dialog = Dialog::builder(parent, title)
         .with_style(DialogStyle::DefaultDialogStyle | DialogStyle::ResizeBorder)
         .with_size(720, 290)
         .build();
@@ -23642,7 +23990,8 @@ fn open_youtube_dialog_ready(
     let query_ctrl = TextCtrl::builder(&panel)
         .with_style(TextCtrlStyle::ProcessEnter)
         .build();
-    query_ctrl.set_accessibility_label(&ui.youtube_search_label);
+    let label = if daily { ui.youtube_search_label.replace("YouTube", "DailyMotion") } else { ui.youtube_search_label.clone() };
+    query_ctrl.set_accessibility_label(&label);
     search_row.add(&query_ctrl, 1, SizerFlag::Expand | SizerFlag::All, 5);
     let search_button = Button::builder(&panel).with_label(&ui.search).build();
     search_button.set_default();
@@ -23651,20 +24000,26 @@ fn open_youtube_dialog_ready(
     let type_row = BoxSizer::builder(Orientation::Horizontal).build();
     let type_label = StaticText::builder(&panel).with_label(&ui.youtube_search_type).build();
     let type_choice = Choice::builder(&panel).build();
-    for label in &ui.youtube_search_types { type_choice.append(label); }
+    for (index, label) in ui.youtube_search_types.iter().enumerate() {
+        if !daily || matches!(index, 1 | 3) { type_choice.append(label); }
+    }
     type_choice.set_accessibility_label(&ui.youtube_search_type);
-    type_choice.set_selection(u32::from(settings.lock().unwrap().sonartube_search_type.min(5)));
+    let selected = if daily { settings.lock().unwrap().dailyemotion_search_type.min(1) }
+        else { settings.lock().unwrap().sonartube_search_type.min(5) };
+    type_choice.set_selection(u32::from(selected));
     type_row.add(&type_label, 0, SizerFlag::All, 5);
     type_row.add(&type_choice, 1, SizerFlag::All | SizerFlag::Expand, 5);
     root.add_sizer(&type_row, 0, SizerFlag::Expand, 0);
     let type_settings = Arc::clone(settings);
     type_choice.on_selection_changed(move |_| {
         let mut settings = type_settings.lock().unwrap();
-        settings.sonartube_search_type = type_choice.get_selection().unwrap_or(0).min(5) as u8;
+        let selected = type_choice.get_selection().unwrap_or(0) as u8;
+        if daily { settings.dailyemotion_search_type = selected.min(1); }
+        else { settings.sonartube_search_type = selected.min(5); }
         settings.save();
     });
     let favorites = Rc::new(RefCell::new(
-        settings.lock().unwrap().youtube_favorites.clone(),
+        online_favorites(&mut settings.lock().unwrap(), daily).clone(),
     ));
     let favorite_controls = if favorites.borrow().is_empty() {
         None
@@ -23680,6 +24035,7 @@ fn open_youtube_dialog_ready(
             5,
         );
         let favorite_choice = Choice::builder(&panel).build();
+        favorite_choice.set_accessibility_label(&ui.youtube_favorites_label);
         for favorite in favorites.borrow().iter() {
             favorite_choice.append(&favorite.title);
         }
@@ -23735,17 +24091,19 @@ fn open_youtube_dialog_ready(
             youtube_busy_timer.store(false, Ordering::SeqCst);
             match result {
                 Ok((results, context)) => {
+                    let direct = results.len() == 1 && results[0].title == results[0].url && !results[0].is_collection;
                     open_youtube_results_dialog(
                         &dialog_timer,
                         &settings_timer,
                         results,
                         context,
                         &audio_context_timer,
-                        false,
+                        direct,
+                        title,
                     )
                 }
                 Err(err) => {
-                    show_message_subdialog(&dialog_timer, &current_ui_strings().youtube_title, &err)
+                    show_message_subdialog(&dialog_timer, title, &err)
                 }
             }
         }
@@ -23765,7 +24123,7 @@ fn open_youtube_dialog_ready(
         if youtube_busy_search.swap(true, Ordering::SeqCst) {
             return;
         }
-        if let Some(url) = direct_external_media_url(&query) {
+        if !daily && !dailyemotion_url(&query) && let Some(url) = direct_external_media_url(&query) {
             youtube_busy_search.store(false, Ordering::SeqCst);
             let (title, duration) =
                 external_media_metadata(&url).unwrap_or_else(|_| (url.clone(), None));
@@ -23781,6 +24139,7 @@ fn open_youtube_dialog_ready(
                 None,
                 &audio_context_direct_open,
                 true,
+                &ui.youtube_title,
             );
             return;
         }
@@ -23789,7 +24148,8 @@ fn open_youtube_dialog_ready(
                 Some(open_youtube_search_progress_dialog(&dialog_search_progress));
         }
         let pending = Arc::clone(&youtube_pending_result_search);
-        let search_type = type_choice.get_selection().unwrap_or(0).min(5) as u8;
+        let selected = type_choice.get_selection().unwrap_or(0) as u8;
+        let search_type = if daily { DAILY_VIDEOS + selected.min(1) } else { selected.min(5) };
         std::thread::spawn(move || {
             let result = youtube_search_with_type(&query, search_type);
             *pending.lock().unwrap() = Some(result);
@@ -23856,8 +24216,7 @@ fn open_youtube_dialog_ready(
             {
                 let mut locked = settings_remove.lock().unwrap();
                 let before_cloud_delete = locked.clone();
-                locked
-                    .youtube_favorites
+                online_favorites(&mut locked, daily)
                     .retain(|favorite| favorite.url != removed_favorite.url);
                 record_explicit_cloud_deletions(&before_cloud_delete, &locked);
                 locked.save();
@@ -23884,7 +24243,7 @@ fn open_youtube_dialog_ready(
             };
             show_message_subdialog(
                 &dialog_remove,
-                &current_ui_strings().youtube_title,
+                title,
                 &message,
             );
         });
@@ -29429,6 +29788,11 @@ local function speak(text)
     end)
 end
 
+mp.register_script_message("sonarpad-announce-track", function(text)
+    mp.osd_message(text)
+    speak(text)
+end)
+
 local function run_shell_async(command, callback)
     mp.command_native_async({
         name = "subprocess",
@@ -30598,6 +30962,7 @@ fn append_tools_multimedia(menu: &Menu, settings: &Settings, ui: &UiStrings) {
         );
     }
     let _ = menu.append_command(ID_TOOLS_SONARMUSIC, "SonarMusic", "SonarMusic", ItemKind::Normal);
+    let _ = menu.append_command(ID_TOOLS_DAILYEMOTION, "DailyEmotion", "DailyEmotion", ItemKind::Normal);
     let _ = menu.append_command(
         ID_TOOLS_CINEMA,
         &ui.cinema_title,
@@ -30755,6 +31120,7 @@ fn rebuild_tools_menu(tools_menu: &Menu, settings: &Settings, ui: &UiStrings) {
             ItemKind::Normal,
         );
         let _ = tools_menu.append_command(ID_TOOLS_SONARMUSIC, "SonarMusic", "SonarMusic", ItemKind::Normal);
+        let _ = tools_menu.append_command(ID_TOOLS_DAILYEMOTION, "DailyEmotion", "DailyEmotion", ItemKind::Normal);
         let _ = tools_menu.append_command(
             ID_TOOLS_CINEMA,
             &ui.cinema_title,
@@ -31466,7 +31832,7 @@ fn main() {
                             Some(&current_article_state_timer),
                         )
                     }
-                    PendingArticleMenuDialog::Source(source_index) => {
+                    PendingArticleMenuDialog::Source { index: source_index, recent } => {
                         let sources = settings_timer.lock().unwrap().article_sources.clone();
                         sources.get(source_index).cloned().and_then(|source| {
                             append_podcast_log(&format!(
@@ -31474,18 +31840,24 @@ fn main() {
                                 source_index,
                                 article_source_label(&source)
                             ));
-                            open_article_source_items_dialog(
+                            let initial_selection = recent.as_ref().map_or(0, |state|
+                                article_initial_selection_from_state(&source, state));
+                            let selected = open_article_source_items_dialog(
                                 &frame_timer,
                                 &source,
                                 source_index,
                                 &sources,
                                 &loading_urls,
-                                0,
+                                initial_selection,
                                 ArticleDialogStateRefs {
                                     current_article_state: Some(&current_article_state_timer),
-                                    pending_article_open: None,
+                                    pending_article_open: recent.as_ref().map(|_| &pending_recent_article_open_timer),
                                 },
-                            )
+                            );
+                            if recent.is_some() && selected.is_some() {
+                                pending_recent_article_open_timer.borrow_mut().take();
+                            }
+                            selected
                         })
                     }
                 };
@@ -31799,7 +32171,6 @@ fn main() {
         let podcast_selection_menu = Rc::clone(&podcast_playback);
         let cursor_moved_menu = Rc::clone(&cursor_moved_by_user);
         let current_article_state_menu = Rc::clone(&current_article_state);
-        let pending_recent_article_open_menu = Rc::clone(&pending_recent_article_open);
         let btn_recent_articles_menu = btn_recent_articles;
         let panel_menu = panel;
         let close_already_confirmed_menu = Rc::clone(&close_already_confirmed);
@@ -31990,7 +32361,7 @@ fn main() {
                 audio_description::open_create_dialog(&f_menu, &settings_menu, &rt_audio_description_menu, &voices_audio_description_menu);
             } else if event.get_id() == ID_TOOLS_MEDIA_TRANSCRIPTION {
                 media_transcription::open_dialog(&f_menu);
-            } else if event.get_id() == ID_TOOLS_YOUTUBE || event.get_id() == ID_TOOLS_SONARMUSIC {
+            } else if event.get_id() == ID_TOOLS_YOUTUBE || event.get_id() == ID_TOOLS_SONARMUSIC || event.get_id() == ID_TOOLS_DAILYEMOTION {
                 let audio_context = AudioDescriptionLaunchContext {
                     main_parent: f_menu,
                     settings: Arc::clone(&settings_menu),
@@ -31999,6 +32370,8 @@ fn main() {
                 };
                 if event.get_id() == ID_TOOLS_SONARMUSIC {
                     sonarmusic_window::open(&f_menu, &settings_menu, &audio_context);
+                } else if event.get_id() == ID_TOOLS_DAILYEMOTION {
+                    open_youtube_dialog_ready(&f_menu, &settings_menu, &audio_context, true);
                 } else {
                     open_youtube_dialog(&f_menu, &settings_menu, &audio_context);
                 }
@@ -32083,46 +32456,13 @@ fn main() {
                 let remembered_article_state = last_article_state()
                     .or_else(|| current_article_state_menu.borrow().clone());
                 if let Some(article_state) = remembered_article_state {
-                    let source_index = article_state.source_index;
-                    let sources = settings_menu.lock().unwrap().article_sources.clone();
-                    let source_opt = sources.get(source_index).cloned();
-                    if let Some(source) = source_opt {
-                        let loading_urls = article_menu_state_menu.lock().unwrap().loading_urls.clone();
-                        let initial_selection = article_initial_selection_from_state(&source, &article_state);
-                        append_podcast_log(&format!(
-                            "recent_articles.menu.current_state source_index={} state_item_index={} computed_initial={} title={} link={}",
-                            source_index, article_state.item_index, initial_selection, article_state.title, article_state.link
-                        ));
-                        if let Some((item, selected_source_index, item_index)) = open_article_source_items_dialog(
-                            &f_menu,
-                            &source,
-                            source_index,
-                            &sources,
-                            &loading_urls,
-                            initial_selection,
-                            ArticleDialogStateRefs {
-                                current_article_state: Some(&current_article_state_menu),
-                                pending_article_open: Some(&pending_recent_article_open_menu),
-                            },
-                        ) {
-                            append_podcast_log(&format!(
-                                "recent_articles.menu.open_now source_index={} item_index={} title={}",
-                                selected_source_index, item_index, item.title
-                            ));
-                            let _ = pending_recent_article_open_menu.borrow_mut().take();
-                            remember_current_article_state(&current_article_state_menu, selected_source_index, item_index, &item);
-                            mark_articles_menu_dirty(&article_menu_state_menu);
-                            show_article_item(
-                                &item,
-                                &rt_articles_menu,
-                                &tc_menu,
-                                &podcast_selection_menu,
-                                &cursor_moved_menu,
-                            );
-                            btn_recent_articles_menu.show(true);
-                            panel_menu.layout();
-                        }
-                    }
+                    // A modal dialog runs timers which may delete the active wxMenuItem.
+                    // Open it from the same queue as the other article source dialogs.
+                    article_menu_state_menu.lock().unwrap().pending_dialog =
+                        Some(PendingArticleMenuDialog::Source {
+                            index: article_state.source_index,
+                            recent: Some(article_state),
+                        });
                 }
             } else if event.get_id() == ID_ARTICLES_ADD_SOURCE {
                 if let Some((title, url)) = open_add_article_source_dialog(&f_menu) {
@@ -32301,7 +32641,7 @@ fn main() {
                 }
             } else if let Some(source_index) = decode_article_source_dialog_menu_id(event.get_id()) {
                 article_menu_state_menu.lock().unwrap().pending_dialog =
-                    Some(PendingArticleMenuDialog::Source(source_index));
+                    Some(PendingArticleMenuDialog::Source { index: source_index, recent: None });
             } else if event.get_id() == ID_ARTICLES_EXPORT_SOURCES {
                 if let Some(path) = open_article_sources_export_dialog(&f_menu) {
                     match export_article_sources_to_opml(&path, &settings_menu) {
@@ -33569,6 +33909,12 @@ fn main() {
                 progress_dialog.set_escape_id(ID_AUDIOBOOK_DIALOG_CANCEL);
                 progress_dialog.show(true);
 
+                let language = normalize_ui_language(&s_save.lock().unwrap().ui_language);
+                let multilingual = edge_tts_support::multilingual_voice(
+                    &language, &voice, &voices_save.lock().unwrap(),
+                );
+                let empty_passages = Arc::new(edge_tts_support::EmptyPassages::new(multilingual));
+                let empty_passages_thread = Arc::clone(&empty_passages);
                 let rt_save = Arc::clone(&rt_s);
                 let abort_requested = Arc::new(AtomicBool::new(false));
                 let abort_requested_thread = Arc::clone(&abort_requested);
@@ -33630,6 +33976,7 @@ fn main() {
                         let abort_worker = Arc::clone(&abort_requested_thread);
                         let failed_worker = Arc::clone(&worker_failed);
                         let cache_worker = cache.clone();
+                        let empty_passages = Arc::clone(&empty_passages_thread);
                         let voice_worker = voice.clone();
                         let engine_worker = engine.clone();
                         let audiobook_conversion_failed_worker =
@@ -33670,6 +34017,7 @@ fn main() {
                                     save_state_worker.lock().unwrap().completed_chunks += 1;
                                     continue;
                                 }
+                                let mut cacheable = false;
                                 let result = if engine_worker == "gemini" {
                                     rt_worker.block_on(gemini_tts::synthesize_cancellable(&chunk, &voice_worker, rate, pitch, volume,
                                         || !abort_worker.load(Ordering::Relaxed) && !failed_worker.load(Ordering::Relaxed)))
@@ -33691,18 +34039,23 @@ fn main() {
                                             pitch,
                                             volume,
                                             index,
+                                            &empty_passages,
                                             || {
                                                 !abort_worker.load(Ordering::Relaxed)
                                                     && !failed_worker.load(Ordering::Relaxed)
                                             },
                                         ),
                                     )
+                                    .map(|chunk| chunk.map(|chunk| {
+                                        cacheable = chunk.cacheable;
+                                        chunk.audio
+                                    }))
                                     .map_err(|error| error.to_string())
                                 };
                                 match result {
                                     Ok(None) => return,
                                     Ok(Some(data)) => {
-                                        if let Some(cache) = cache_worker.as_ref()
+                                        if cacheable && let Some(cache) = cache_worker.as_ref()
                                             && let Err(error) = cache.store(index, &data)
                                         {
                                             append_podcast_log(&format!(
@@ -33770,6 +34123,11 @@ fn main() {
                             return;
                         };
                         full_audio.extend(data);
+                    }
+                    if full_audio.is_empty() {
+                        save_state_thread.lock().unwrap().error_message =
+                            Some(audiobook_conversion_failed.clone());
+                        return;
                     }
 
                     let extension = path_buf
@@ -33919,6 +34277,11 @@ fn main() {
                         return;
                     }
 
+                    if !*cancel_pending_tick.borrow() && empty_passages.take_question() {
+                        progress_timer_handle.stop();
+                        ask_about_empty_passages(&progress_dialog_handle, &empty_passages);
+                        progress_timer_handle.start(100, false);
+                    }
                     let state = save_state_tick.lock().unwrap();
                     if let Some(error_message) = state.error_message.as_ref() {
                         *finalizing_tick.borrow_mut() = true;
@@ -34551,7 +34914,9 @@ mod ytdlp_path_tests {
         assert!(opener.contains(".spawn()"));
         assert!(!opener.contains("ytdl://"));
         assert!(!opener.contains("try_ytdl_first"));
-        assert!(opener.contains("YOUTUBE_PLAYER_EXTRACTOR_ARGS"));
+        assert!(opener.contains("--audio-file={audio}"));
+        assert!(opener.contains("--ytdl=no"));
+        assert!(opener.contains("sonarmusic::resolve_playback(watch, video)"));
     }
 
     #[test]
@@ -34585,8 +34950,10 @@ mod ytdlp_path_tests {
             .map(|offset| start + offset)
             .expect("function after YouTube save");
         let save = &source[start..end];
-        assert!(save.contains("18/bestaudio[ext=mp3]/bestaudio/best"));
-        assert!(source.contains("youtube:player_client=android"));
+        assert!(save.contains("bestaudio[ext=m4a]/bestaudio/best"));
+        assert!(save.contains("sonarmusic::resolve_download"));
+        assert!(save.contains("dailyemotion::resolve"));
+        assert!(save.contains("save_resolved_media(&media"));
         assert!(save.contains("best[ext=mp4]/best"));
         assert!(save.contains("best[ext=mp4][height<=720]/best[height<=720]/best"));
         assert!(save.contains("bestaudio[language=ita]/bestaudio/best"));
@@ -34631,7 +34998,7 @@ mod ytdlp_path_tests {
             .map(|offset| start + offset)
             .expect("function after YouTube initial dialog");
         let dialog = &source[start..end];
-        assert!(dialog.contains("if let Some(url) = direct_external_media_url(&query)"));
+        assert!(dialog.contains("let Some(url) = direct_external_media_url(&query)"));
         assert!(dialog.contains("external_media_metadata(&url)"));
         assert!(dialog.contains("open_youtube_results_dialog("));
         assert!(dialog.contains("&audio_context_direct_open"));

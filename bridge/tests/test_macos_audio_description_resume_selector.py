@@ -60,6 +60,12 @@ class MacAudioDescriptionResumeSelectorTests(unittest.TestCase):
         self.assertIn("d_resume.end_modal(ID_AUDIO_DESCRIPTION_CLOSE);", resume)
 
 
+    def test_quota_stop_uses_the_job_cancellation_path(self):
+        bridge = (ROOT / "src" / "audio_description_bridge.rs").read_text(encoding="utf-8")
+        stop = bridge.split("AudioDescriptionQuotaDecision::Stop => {", 1)[1].split("}", 1)[0]
+        self.assertIn("cancel.store(true, Ordering::SeqCst);", stop)
+        self.assertIn("continue;", stop)
+
     def test_single_continue_starts_resume_job_directly(self):
         audio = AUDIO.read_text(encoding="utf-8")
         start = audio.index("continue_interrupted.on_click")

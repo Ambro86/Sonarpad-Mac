@@ -47,7 +47,9 @@ class MacYoutubeSaveFormatsTests(unittest.TestCase):
             '"libmp3lame"',
             '"matroska"',
         ):
-            self.assertIn(expected, converted)
+            self.assertIn(expected, (ROOT / "src/youtube_save_attempt.rs").read_text(encoding="utf-8"))
+        self.assertIn("youtube_save_attempt::configure_output", converted)
+        self.assertIn("youtube_save_attempt::configure_streams", converted)
         save = block("fn save_youtube_to_path", "type YoutubeResultsPayload")
         self.assertIn('if format != "mp4"', save)
         self.assertIn("save_youtube_converted_with_ffmpeg", save)

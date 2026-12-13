@@ -13,6 +13,14 @@ BINDINGS = set(re.findall(r"crate::((?:documents::)?ID_\w+),", SHORTCUTS))
 
 
 class MenuShortcutTests(unittest.TestCase):
+    def test_recent_articles_defers_modal_until_after_menu_dispatch(self):
+        start = MAIN.index("} else if event.get_id() == ID_RECENT_ARTICLES")
+        end = MAIN.index("} else if event.get_id() == ID_ARTICLES_ADD_SOURCE", start)
+        handler = MAIN[start:end]
+        self.assertIn("PendingArticleMenuDialog::Source", handler)
+        self.assertIn("recent: Some(article_state)", handler)
+        self.assertNotIn("open_article_source_items_dialog(", handler)
+
     def test_production_registry(self):
         constants = dict(re.findall(r"const (ID_\w+): i32 = (\d+);", MAIN))
         # wxWidgets' native macOS menu identifiers.

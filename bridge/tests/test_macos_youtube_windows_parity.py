@@ -24,17 +24,19 @@ class MacYoutubeWindowsParityTests(unittest.TestCase):
         self.assertIn('resources_dir.join("deno")', b)
         self.assertIn('.filter(|deno| deno.is_file())', b)
 
-    def test_open_resolves_stable_progressive_stream_before_mpv(self):
-        b = block('fn resolve_youtube_playback_url', 'fn configure_youtube_mpv_command')
-        for expected in ('--no-playlist', '--no-warnings', 'YOUTUBE_MPV_STREAM_FORMAT', '.arg("-g")', '.arg("--")'):
+    def test_internal_resolver_precedes_extractors(self):
+        routing = (ROOT / 'src' / 'youtube_playback.rs').read_text(encoding='utf-8')
+        self.assertIn('[Source::Internal, Source::Php, Source::Ytdlp]', routing)
+        b = block('fn configure_youtube_mpv_command', 'fn spawn_youtube_mpv')
+        for expected in ('--ytdl=no', '--audio-file={audio}', '--vid=no', 'YOUTUBE_MPV_STREAM_FORMAT'):
             self.assertIn(expected, b)
         self.assertNotIn('player_client=', b)
 
     def test_mpv_receives_resolved_url_with_stable_format_options(self):
         b = block('fn configure_youtube_mpv_command', 'fn find_youtube_temp_download')
-        self.assertIn('.arg(url)', b)
+        self.assertIn('online && allow_bookmarks', b)
         self.assertIn('ytdl_hook-ytdl_path={}', b)
-        self.assertIn('--ytdl-raw-options=js-runtimes=deno:{}', b)
+        self.assertIn('js-runtimes=deno:{}', b)
         self.assertIn('18/best[height<=360][ext=mp4]/best[height<=480]/best', MAIN)
         self.assertIn('--aid=auto', b)
         self.assertIn('--audio-channels=stereo', b)
@@ -44,11 +46,11 @@ class MacYoutubeWindowsParityTests(unittest.TestCase):
 
     def test_resolved_url_is_passed_to_mpv(self):
         b = block('fn open_youtube_with_windows_flow', 'fn find_youtube_temp_download')
-        self.assertIn('resolve_youtube_playback_url(&ytdlp, url)?', b)
-        self.assertIn('open_youtube_with_mpv(&playback_url, title)', b)
+        self.assertIn('sonarmusic::resolve_playback(watch, video)', b)
+        self.assertIn('open_youtube_with_mpv_input(url, title, &cancel_requested, direct)', b)
 
     def test_mac_keeps_opening_progress_and_cancel_only(self):
-        b = block('let choice_open = choice;', 'let choice_save = choice;')
+        b = block('let youtube_pending_playback_open = Arc::clone(', 'let choice_save = choice;')
         self.assertIn('open_youtube_open_progress_dialog', b)
         self.assertIn('Some(Arc::clone(&cancel_requested))', b)
         self.assertIn('open_youtube_with_windows_flow', b)
@@ -65,11 +67,27 @@ class MacYoutubeWindowsParityTests(unittest.TestCase):
 
     def test_save_uses_windows_selectors(self):
         b = block('fn save_youtube_mp3_with_ffmpeg', 'type YoutubeResultsPayload')
-        self.assertIn('18/bestaudio[ext=mp3]/bestaudio/best', b)
+        self.assertIn('bestaudio[ext=m4a]/bestaudio/best', b)
         self.assertIn('best[ext=mp4]/best', b)
         self.assertIn('best[ext=mp4][height<=720]/best[height<=720]/best', b)
+        save = block('fn save_youtube_to_path', 'type YoutubeResultsPayload')
+        self.assertLess(save.index('sonarmusic::resolve_download'), save.index('ytdlp_log_basic_diagnostics'))
+        self.assertLess(save.index('dailyemotion::resolve'), save.index('save_youtube_mp3_with_ffmpeg'))
         self.assertIn('--merge-output-format', b)
         self.assertIn('--progress-template', b)
+
+    def test_dailyemotion_uses_the_sonartube_dialog_and_actions(self):
+        self.assertIn("open_youtube_dialog_ready(parent, settings, audio_context, false)", MAIN)
+        self.assertIn("open_youtube_dialog_ready(&f_menu, &settings_menu, &audio_context, true)", MAIN)
+        search = block("fn open_youtube_dialog_ready(", "struct NewCalendarReminder")
+        self.assertIn("settings.dailyemotion_search_type", search)
+        self.assertIn("settings.sonartube_search_type", search)
+        self.assertIn("open_youtube_results_dialog(", search)
+        results = block("fn open_youtube_results_dialog(", "fn open_youtube_dialog(")
+        self.assertIn("online_favorites(", results)
+        for action in ("save_button", "transcribe_button", "create_audio_description_button"):
+            self.assertIn("buttons.add(&" + action, results)
+        self.assertEqual(MAIN.count("fn open_youtube_results_dialog("), 1)
 
     def test_audio_description_still_uses_same_save_wrapper(self):
         b = block('let choice_audio_description = choice;', 'let choice_favorite = choice;')

@@ -1,11 +1,14 @@
 Seznam změn
 
-Verze 0.5.7 - 29. listopadu 2026
+Verze 0.5.7 - 13. prosince 2026
 
 1. Když TMDB označí film nebo seriál jako animovaný, Sonarpad automaticky vyhledá titul na AniListu. Gemini využije ilustrace postav jako pomůcku při jejich rozpoznávání ve scéně. Pokud titul nelze spolehlivě určit nebo chybějí obrázky, tvorba audiopopisu pokračuje jako obvykle.
 2. Nabídka Úpravy umožňuje vrátit a zopakovat změnu, vyjmout, kopírovat, vložit a vybrat vše.
 3. Nabídka kategorií podcastů a možnosti rychlosti, výšky a hlasitosti řeči používají jazyk rozhraní.
 4. V nastavení lze pro ukládání textu zvolit konce řádků Unix (LF, výchozí) nebo Windows (CRLF). Při otevření se rozpoznají také konce řádků systému Windows a klasického Macu.
+5. V SonarTube a SonarMusic opět funguje přehrávání a stahování.
+6. Nová funkce DailyEmotion má stejné rozhraní jako SonarTube. Můžete vyhledávat videa a kanály, přidávat je do oblíbených a videa přehrávat nebo stahovat.
+7. Při vytváření zvukového popisu můžete zadat vlastní pokyny pro Gemini, například „Zaměř se hlavně na oblečení“ nebo „Popiš pohledy, které si postavy vyměňují“. U sportovního přenosu zkuste „Zaměř se hlavně na průběh hry“. Můžete také požádat o jednodušší jazyk nebo méně formální tón. Pokud pole necháte prázdné, zvukový popis se vytvoří jako dosud. Sonarpad si pokyny pamatuje i po opětovném spuštění, a to i tehdy, když okno zavřete bez zahájení tvorby zvukového popisu. Pokyny můžete kdykoli upravit nebo smazat.
 
 Verze 0.5.6 - 16. listopadu 2026
 

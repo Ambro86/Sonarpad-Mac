@@ -17,6 +17,7 @@ enum Reply {
     Page(Request, Page, bool),
     Suggestions(Vec<String>),
     Saved(std::path::PathBuf),
+    AudioDescription(std::path::PathBuf),
     Transcription(crate::YoutubeTranscriptionDownload),
 }
 #[derive(Clone, Copy)]
@@ -37,6 +38,7 @@ struct Controls {
     quality: Choice,
     save: Button,
     transcribe: Button,
+    describe: Button,
     back: Button,
     favorites_label: StaticText,
     favorites: Choice,
@@ -101,10 +103,12 @@ impl Controls {
         self.quality.show(playable);
         self.save.show(playable);
         self.transcribe.show(playable);
+        self.describe.show(playable);
         self.format.enable(!busy && playable);
         self.quality.enable(!busy && playable);
         self.save.enable(!busy && playable);
         self.transcribe.enable(!busy && playable);
+        self.describe.enable(!busy && playable);
         self.add_favorite.enable(
             !busy && suggestions.is_none() && matches!(row, Some(ResultRow::Item(_))) && available,
         );
@@ -252,8 +256,12 @@ pub(crate) fn open(
     let transcribe = Button::builder(&panel)
         .with_label(&crate::media_transcription::action_label())
         .build();
+    let describe = Button::builder(&panel)
+        .with_label(&crate::audio_description::menu_label())
+        .build();
     actions.add(&save, 0, SizerFlag::All, 5);
     actions.add(&transcribe, 0, SizerFlag::All, 5);
+    actions.add(&describe, 0, SizerFlag::All, 5);
     root.add_sizer(&actions, 0, SizerFlag::Expand, 0);
     let favorites_label = StaticText::builder(&panel)
         .with_label(&text("favorites"))
@@ -313,6 +321,7 @@ pub(crate) fn open(
         quality,
         save,
         transcribe,
+        describe,
         back,
         favorites_label,
         favorites,
@@ -352,7 +361,11 @@ pub(crate) fn open(
     let busy = Rc::new(Cell::new(false));
     let (tx, rx) = mpsc::channel::<Result<Reply, String>>();
     let media_progress = Rc::new(RefCell::new(None::<crate::YoutubeSearchProgressDialog>));
-    for (button, transcription) in [(save, false), (transcribe, true)] {
+    for (button, transcription, description) in [
+        (save, false, false),
+        (transcribe, true, false),
+        (describe, false, true),
+    ] {
         let view = view.clone();
         let suggestions = suggestions.clone();
         let history = history.clone();
@@ -384,6 +397,7 @@ pub(crate) fn open(
                 .get(format.get_selection().unwrap_or(0) as usize)
                 .copied()
                 .unwrap_or("mp3");
+            let selected_format = if description { "mp4" } else { selected_format };
             let selected_quality = if quality.get_selection().unwrap_or(0) == 0 {
                 "best"
             } else {
@@ -392,7 +406,12 @@ pub(crate) fn open(
             let output = if transcription {
                 None
             } else {
-                match crate::prompt_youtube_save_path(&dialog, &item.title, selected_format) {
+                match crate::prompt_youtube_save_path(
+                    &dialog,
+                    "SonarMusic",
+                    &item.title,
+                    selected_format,
+                ) {
                     Ok(Some(path)) => Some(path),
                     Ok(None) => return,
                     Err(error) => {
@@ -401,7 +420,7 @@ pub(crate) fn open(
                     }
                 }
             };
-            if !transcription {
+            if !transcription && !description {
                 let mut settings = settings.lock().unwrap();
                 settings.last_youtube_save_format = selected_format.to_owned();
                 settings.save();
@@ -418,7 +437,13 @@ pub(crate) fn open(
             std::thread::spawn(move || {
                 let reply = if let Some(output) = output {
                     crate::save_youtube_to_path(&url, selected_format, selected_quality, output)
-                        .map(Reply::Saved)
+                        .map(|path| {
+                            if description {
+                                Reply::AudioDescription(path)
+                            } else {
+                                Reply::Saved(path)
+                            }
+                        })
                 } else {
                     crate::download_youtube_for_transcription(&url, &item.title)
                         .map(Reply::Transcription)
@@ -537,6 +562,7 @@ pub(crate) fn open(
     let sg = suggestions.clone();
     let lang = locale.clone();
     let settings = Arc::clone(settings);
+    let description_context = audio.clone();
     let audio = audio.clone();
     let opening_busy = busy.clone();
     let activate = Rc::new(move || {
@@ -589,7 +615,7 @@ pub(crate) fn open(
             return;
         };
         if let Some(url) = item.watch_url() {
-            crate::open_youtube_results_dialog_with_title(
+            crate::open_youtube_results_dialog(
                 &dialog,
                 &settings,
                 vec![crate::YoutubeSearchResult {
@@ -814,6 +840,9 @@ pub(crate) fn open(
                         "SonarMusic",
                         &crate::youtube_save_completed_message(&path),
                     );
+                }
+                Ok(Reply::AudioDescription(path)) => {
+                    description_context.open_with_input(&dialog, path);
                 }
                 Ok(Reply::Transcription(download)) => {
                     crate::media_transcription::open_dialog_with_input(

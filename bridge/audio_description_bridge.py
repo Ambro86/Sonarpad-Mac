@@ -567,6 +567,9 @@ seconds, timestamps or any other timing field.
         "most once; do not invent ids. If a slot truly cannot be described visually, omit only that id "
         "instead of inventing timing or content.\n\n" + "\n".join(slot_lines)
     )
+    focus = (request.get("user_prompt") or "").strip()
+    if focus:
+        user_prompt += f"\n\n*   **User's Specific Focus:** {focus}"
     config = gemini_helpers.build_generation_config(
         system_instruction_text=system_instruction,
         is_json_response=True,
@@ -751,7 +754,7 @@ def run(request: dict) -> dict:
     generated = audio_describer.generate_descriptions_chunked(
         input_path,
         CHUNK_DURATION_SECONDS,
-        "",
+        (request.get("user_prompt") or "").strip(),
         _gemini_status,
         dialogue_free_windows=free_windows_text,
         dialogue_intervals=dialogue_intervals,

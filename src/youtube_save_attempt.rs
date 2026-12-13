@@ -95,3 +95,119 @@ pub fn run(command: &mut Command, idle_limit: Duration) -> io::Result<Output> {
         }
     })
 }
+
+pub fn is_video(format: &str) -> bool {
+    matches!(format, "mp4" | "avi" | "mov" | "mkv")
+}
+
+pub fn configure_streams(
+    cmd: &mut Command,
+    media: &crate::youtube_playback::Media,
+    format: &str,
+) -> Result<(), String> {
+    cmd.args([
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-xerror",
+        "-y",
+        "-rw_timeout",
+        "15000000",
+        "-i",
+        &media.primary,
+    ]);
+    if is_video(format) {
+        if let Some(audio) = &media.audio {
+            cmd.args([
+                "-rw_timeout",
+                "15000000",
+                "-i",
+                audio,
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-shortest",
+            ]);
+        } else {
+            cmd.args(["-map", "0:v:0", "-map", "0:a:0"]);
+        }
+    } else {
+        cmd.args(["-map", "0:a:0"]);
+    }
+    configure_output(cmd, format)
+}
+
+pub fn configure_output(ffmpeg_command: &mut Command, format: &str) -> Result<(), String> {
+    match format {
+        "mp3" => {
+            ffmpeg_command.args(["-vn", "-c:a", "libmp3lame", "-b:a", "192k"]);
+        }
+        "mp4" => {
+            ffmpeg_command.args(["-c", "copy", "-movflags", "+faststart"]);
+        }
+        "wav" => {
+            ffmpeg_command.args(["-vn", "-c:a", "pcm_s16le", "-f", "wav"]);
+        }
+        "aiff" => {
+            ffmpeg_command.args(["-vn", "-c:a", "pcm_s16be", "-f", "aiff"]);
+        }
+        "m4a" | "m4b" => {
+            ffmpeg_command.args(["-vn", "-c:a", "aac", "-b:a", "192k", "-f", "ipod"]);
+        }
+        "flac" => {
+            ffmpeg_command.args(["-vn", "-c:a", "flac", "-f", "flac"]);
+        }
+        "avi" => {
+            ffmpeg_command.args([
+                "-c:v",
+                "mpeg4",
+                "-q:v",
+                "3",
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                "192k",
+                "-f",
+                "avi",
+            ]);
+        }
+        "mov" => {
+            ffmpeg_command.args([
+                "-c:v", "mpeg4", "-q:v", "3", "-c:a", "aac", "-b:a", "192k", "-f", "mov",
+            ]);
+        }
+        "mkv" => {
+            ffmpeg_command.args([
+                "-c:v", "mpeg4", "-q:v", "3", "-c:a", "aac", "-b:a", "192k", "-f", "matroska",
+            ]);
+        }
+        _ => {
+            return Err(format!("Formato YouTube non supportato: {format}"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn native_maps_require_sound_for_all_video_exports() {
+    for format in [
+        "mp4", "mov", "mkv", "avi", "mp3", "wav", "aiff", "m4a", "m4b", "flac",
+    ] {
+        for split in [true, false] {
+            let mut media = crate::youtube_playback::Media::from("primary");
+            media.audio = split.then(|| "alternate".into());
+            let mut command = Command::new("converter");
+            configure_streams(&mut command, &media, format).unwrap();
+            let args = command
+                .get_args()
+                .map(|arg| arg.to_str().unwrap())
+                .collect::<Vec<_>>();
+            let video = ["mp4", "mov", "mkv", "avi"].contains(&format);
+            assert_eq!(args.contains(&"0:v:0"), video);
+            assert_eq!(args.contains(&"alternate"), video && split);
+            assert!(args.contains(&if video && split { "1:a:0" } else { "0:a:0" }));
+            assert_eq!(args.contains(&"-vn"), !video);
+        }
+    }
+}

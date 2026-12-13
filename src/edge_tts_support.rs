@@ -7,9 +7,98 @@ use sha2::{Digest, Sha256};
 use std::future::Future;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 const EDGE_PREVIEW_ATTEMPTS: usize = 6;
+const AUDIOBOOK_EMPTY_ATTEMPTS: usize = 3;
+
+pub fn multilingual_voice(language: &str, primary: &str, voices: &[edge_tts::VoiceInfo]) -> String {
+    let preferred = match language {
+        "it" => "it-IT-GiuseppeMultilingualNeural",
+        "fr" => "fr-FR-RemyMultilingualNeural",
+        "de" => "de-DE-FlorianMultilingualNeural",
+        "pt" => "pt-BR-ThalitaMultilingualNeural",
+        _ => "en-US-AvaMultilingualNeural",
+    };
+    let available = || {
+        voices
+            .iter()
+            .filter(|v| v.short_name.ends_with("MultilingualNeural") && v.short_name != primary)
+    };
+    available()
+        .filter(|v| v.locale.split('-').next() == Some(language))
+        .min_by_key(|v| v.short_name != preferred)
+        .or_else(|| available().find(|v| v.short_name == preferred))
+        .or_else(|| available().find(|v| v.locale == "en-US"))
+        .or_else(|| available().next())
+        .map_or_else(
+            || {
+                if preferred == primary {
+                    "en-US-EmmaMultilingualNeural"
+                } else {
+                    preferred
+                }
+                .to_owned()
+            },
+            |v| v.short_name.clone(),
+        )
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum EmptyPassageChoice {
+    Unasked,
+    Requested,
+    Showing,
+    Answer(bool),
+}
+
+pub struct EmptyPassages {
+    pub voice: String,
+    choice: Mutex<EmptyPassageChoice>,
+}
+
+impl EmptyPassages {
+    pub fn new(voice: String) -> Self {
+        Self {
+            voice,
+            choice: Mutex::new(EmptyPassageChoice::Unasked),
+        }
+    }
+
+    pub fn take_question(&self) -> bool {
+        let mut choice = self.choice.lock().unwrap();
+        if *choice != EmptyPassageChoice::Requested {
+            return false;
+        }
+        *choice = EmptyPassageChoice::Showing;
+        true
+    }
+
+    pub fn answer(&self, use_voice: bool) {
+        *self.choice.lock().unwrap() = EmptyPassageChoice::Answer(use_voice);
+    }
+
+    async fn decision(&self, active: &impl Fn() -> bool) -> Option<bool> {
+        while active() {
+            {
+                let mut choice = self.choice.lock().unwrap();
+                match *choice {
+                    EmptyPassageChoice::Answer(value) => return Some(value),
+                    EmptyPassageChoice::Unasked => *choice = EmptyPassageChoice::Requested,
+                    _ => {}
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        None
+    }
+}
+
+pub struct AudiobookChunk {
+    pub audio: Vec<u8>,
+    pub cacheable: bool,
+}
 
 fn validate_audio(audio: &[u8]) -> Result<()> {
     validate_audio_cancellable(audio, &|| true).map(|_| ())
@@ -66,6 +155,7 @@ where
     D: Fn(&anyhow::Error, usize) -> Duration,
 {
     let mut attempt = 1usize;
+    let mut empty_replies = 0;
     loop {
         if !is_active() {
             return Ok(None);
@@ -87,6 +177,14 @@ where
             Err(error) => error,
         };
         let exhausted = max_attempts.is_some_and(|limit| attempt >= limit.max(1));
+        // Unbounded retries belong to audiobook export. Only a completed Edge
+        // response with zero audio bytes counts towards the per-passage limit.
+        if max_attempts.is_none() && error.is::<edge_tts::EmptyEdgeAudio>() {
+            empty_replies += 1;
+            if empty_replies >= AUDIOBOOK_EMPTY_ATTEMPTS {
+                return Err(error);
+            }
+        }
         if !edge_tts::is_transient_edge_error(&error) || exhausted {
             return Err(error);
         }
@@ -195,25 +293,69 @@ pub async fn synthesize_audiobook_chunk<F: Fn() -> bool>(
     pitch: i32,
     volume: i32,
     chunk_index: usize,
+    empty: &EmptyPassages,
     is_active: F,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Option<AudiobookChunk>> {
     let label = format!("audiobook_chunk_{chunk_index}");
-    synthesize_audiobook_parts(text, voice, &is_active, &mut |part: String| {
+    let recovered = std::cell::Cell::new(false);
+    let audio = synthesize_audiobook_parts(text, voice, &is_active, &mut |part: String| {
         let is_active = &is_active;
         let label = &label;
+        let recovered = &recovered;
         async move {
-            // The Windows export policy retries transient transport and
-            // decoding failures until Stop; permanent errors remain fatal.
-            synthesize_playable_text(&part, voice, rate, pitch, volume, None, label, is_active)
-                .await
+            match synthesize_playable_text(
+                &part, voice, rate, pitch, volume, None, label, is_active,
+            )
+            .await
+            {
+                Err(error) if error.is::<edge_tts::EmptyEdgeAudio>() => {}
+                result => return result,
+            }
+            recovered.set(true);
+            match empty.decision(is_active).await {
+                None => return Ok(None),
+                Some(false) => {
+                    crate::append_podcast_log(&format!("edge_tts.audiobook.empty_skipped {label}"));
+                    return Ok(Some(Vec::new()));
+                }
+                Some(true) => {}
+            }
+            crate::append_podcast_log(&format!(
+                "edge_tts.audiobook.empty_retry {label} voice={}",
+                empty.voice
+            ));
+            match synthesize_playable_text(
+                &part,
+                &empty.voice,
+                rate,
+                pitch,
+                volume,
+                None,
+                label,
+                is_active,
+            )
+            .await
+            {
+                Err(error) if error.is::<edge_tts::EmptyEdgeAudio>() => {
+                    crate::append_podcast_log(&format!(
+                        "edge_tts.audiobook.multilingual_empty_skipped {label}"
+                    ));
+                    Ok(Some(Vec::new()))
+                }
+                result => result,
+            }
         }
     })
-    .await
+    .await?;
+    Ok(audio.map(|audio| AudiobookChunk {
+        cacheable: !recovered.get() && !audio.is_empty(),
+        audio,
+    }))
 }
 
 fn is_lithuanian_audio_suspicious(text: &str, audio_len: usize) -> bool {
     let text_len = text.encode_utf16().count();
-    text_len >= 120 && audio_len < text_len.saturating_mul(120)
+    audio_len > 0 && text_len >= 120 && audio_len < text_len.saturating_mul(120)
 }
 
 fn split_lithuanian_text_in_two(text: &str) -> Option<(String, String)> {
@@ -575,6 +717,58 @@ mod tests {
         // A synthetic 440 Hz tone, 24 kHz / 48 kbps MP3, exercises the actual
         // decoder without a live Edge service or an audio output device.
         include_bytes!("../tests/fixtures/edge_tts_sample.mp3").to_vec()
+    }
+
+    #[tokio::test]
+    async fn audiobook_counts_only_completed_empty_turns() {
+        let calls = Cell::new(0);
+        let error = retry_playable_audio(
+            || {
+                calls.set(calls.get() + 1);
+                let error = match calls.get() {
+                    1 | 3 | 6 => anyhow!(edge_tts::EmptyEdgeAudio),
+                    2 | 4 => anyhow!("HTTP 429"),
+                    5 => anyhow!("invalid audio: decode failed"),
+                    _ => panic!("a fourth empty attempt should not be needed"),
+                };
+                std::future::ready(Err(error))
+            },
+            &|| true,
+            None,
+            |_, _| Duration::ZERO,
+            "audiobook",
+        )
+        .await
+        .unwrap_err();
+        assert!(error.is::<edge_tts::EmptyEdgeAudio>());
+        assert_eq!(calls.get(), 6);
+    }
+
+    #[tokio::test]
+    async fn empty_passages_share_one_answer_per_book_and_allow_stop() {
+        for answer in [true, false] {
+            let passages = EmptyPassages::new(String::new());
+            assert!(!passages.take_question());
+            let ui = async {
+                assert!(passages.take_question());
+                assert!(!passages.take_question());
+                passages.answer(answer);
+            };
+            let (a, b, ()) =
+                tokio::join!(biased; passages.decision(&|| true), passages.decision(&|| true), ui);
+            assert_eq!((a, b), (Some(answer), Some(answer)));
+            assert_eq!(passages.decision(&|| true).await, Some(answer));
+            assert!(!passages.take_question());
+        }
+        let passages = EmptyPassages::new(String::new());
+        let active = Cell::new(true);
+        let is_active = || active.get();
+        let stop = async {
+            assert!(passages.take_question());
+            active.set(false);
+        };
+        let (decision, ()) = tokio::join!(biased; passages.decision(&is_active), stop);
+        assert_eq!(decision, None);
     }
 
     #[tokio::test]

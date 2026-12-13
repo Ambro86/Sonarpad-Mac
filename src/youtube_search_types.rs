@@ -40,6 +40,7 @@ pub fn filter(value: &mut Value, kind: u8) {
                     "channelRenderer" => "channel",
                     "playlistRenderer" | "radioRenderer" => "playlist",
                     "lockupViewModel" => match renderer["contentType"].as_str().unwrap_or("") {
+                        "LOCKUP_CONTENT_TYPE_CHANNEL" => "channel",
                         "LOCKUP_CONTENT_TYPE_VIDEO" => "video",
                         "LOCKUP_CONTENT_TYPE_PLAYLIST" => "playlist",
                         "LOCKUP_CONTENT_TYPE_COURSE" => "course",

@@ -47,6 +47,7 @@ pub fn render(
     output: &Path,
     voice: &Voice,
     runtime: &tokio::runtime::Runtime,
+    empty: &crate::edge_tts_support::EmptyPassages,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(u32),
 ) -> Result<(), String> {
@@ -115,6 +116,7 @@ pub fn render(
         let audio = if let Some(audio) = cache.as_ref().and_then(|c| c.load(index)) {
             audio
         } else {
+            let mut cacheable = false;
             let audio = if voice.engine == "gemini" {
                 gemini_batch
                     .pop_front()
@@ -129,7 +131,7 @@ pub fn render(
                     voice.volume,
                 )?
             } else {
-                runtime
+                let result = runtime
                     .block_on(crate::edge_tts_support::synthesize_audiobook_chunk(
                         chunk,
                         &voice.name,
@@ -137,12 +139,15 @@ pub fn render(
                         voice.pitch,
                         voice.volume,
                         index,
+                        empty,
                         || !cancel.load(Ordering::Relaxed),
                     ))
                     .map_err(|e| e.to_string())?
-                    .ok_or("__CANCELLED__")?
+                    .ok_or("__CANCELLED__")?;
+                cacheable = result.cacheable;
+                result.audio
             };
-            if let Some(cache) = &cache
+            if cacheable && let Some(cache) = &cache
                 && let Err(e) = cache.store(index, &audio)
             {
                 crate::append_podcast_log(&format!("batch_audiobooks.cache_write: {e}"));
@@ -150,6 +155,10 @@ pub fn render(
             audio
         };
         check(cancel)?;
+        if audio.is_empty() && !system && voice.engine != "gemini" {
+            progress(((index + 1) * 85 / chunks.len()) as u32);
+            continue;
+        }
         let decoder = rodio::Decoder::new(Cursor::new(audio.clone())).map_err(|e| e.to_string())?;
         let rate = decoder.sample_rate() as f64 * decoder.channels() as f64;
         let mut samples = 0_u64;
@@ -165,6 +174,9 @@ pub fn render(
         duration += samples as f64 / rate;
         writer.write_all(&audio).map_err(|e| e.to_string())?;
         progress(((index + 1) * 85 / chunks.len()) as u32);
+    }
+    if duration == 0.0 {
+        return Err("Empty synthesized audio".into());
     }
     writer.flush().map_err(|e| e.to_string())?;
     drop(writer);

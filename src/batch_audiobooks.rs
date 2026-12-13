@@ -198,7 +198,8 @@ pub fn open_dialog(
     let close_after = Rc::new(Cell::new(false));
     let cancel = Arc::new(AtomicBool::new(false));
     let job = Arc::new(Mutex::new(Progress::new(&[])));
-    let timer = Timer::new(&dialog);
+    let active_passages = Arc::new(Mutex::new(None));
+    let timer = Rc::new(Timer::new(&dialog));
 
     let f = files.clone();
     let l = labels.clone();
@@ -281,6 +282,7 @@ pub fn open_dialog(
     let rt = runtime.clone();
     let settings = settings.clone();
     let voices = voices.clone();
+    let passages_start = active_passages.clone();
     let main_parent = *parent;
     start.on_click(move |_| {
         if b.get() {
@@ -321,6 +323,9 @@ pub fn open_dialog(
         let c = c.clone();
         let j = j.clone();
         let rt = rt.clone();
+        let language = crate::normalize_ui_language(&settings.lock().unwrap().ui_language);
+        let multilingual = crate::edge_tts_support::multilingual_voice(&language, &voice.name, &voices.lock().unwrap());
+        let passages = passages_start.clone();
         std::thread::spawn(move || {
             engine::run(
                 &inputs,
@@ -329,7 +334,11 @@ pub fn open_dialog(
                 subfolders,
                 &c,
                 |input, output, cancel, progress| {
-                    renderer::render(input, output, &voice, &rt, cancel, progress)
+                    let empty = Arc::new(crate::edge_tts_support::EmptyPassages::new(multilingual.clone()));
+                    *passages.lock().unwrap() = Some(empty.clone());
+                    let result = renderer::render(input, output, &voice, &rt, &empty, cancel, progress);
+                    *passages.lock().unwrap() = None;
+                    result
                 },
                 |p| *j.lock().unwrap() = p.clone(),
             );
@@ -348,9 +357,17 @@ pub fn open_dialog(
     let closing = close_after.clone();
     let c = cancel.clone();
     let last = Cell::new(None);
+    let timer_tick = Rc::downgrade(&timer);
     timer.on_tick(move |_| {
         if !b.get() {
             return;
+        }
+        let empty = active_passages.lock().unwrap().clone();
+        if !c.load(Ordering::Relaxed) && let Some(empty) = empty
+            && empty.take_question() && let Some(timer) = timer_tick.upgrade() {
+            timer.stop();
+            crate::ask_about_empty_passages(&dialog, &empty);
+            timer.start(150, false);
         }
         let p = j.lock().unwrap().clone();
         let completed = p

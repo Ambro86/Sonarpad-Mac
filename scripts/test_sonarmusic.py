@@ -19,6 +19,9 @@ edition="2024"
 [workspace]
 [dependencies]
 serde_json="1.0"
+serde={version="1",features=["derive"]}
+chrono="0.4"
+hex="0.4"
 reqwest={version="0.12",features=["blocking","json","rustls-tls"]}
 wxdragon="0.9.18"
 ''', encoding='utf8')
@@ -33,12 +36,15 @@ use wxdragon::prelude::*;
 #[path="UI"] mod sonarmusic_window;
 #[path="LABELS"] mod result_labels;
 const SONARPAD_ROUTE_CLIENT_TOKEN:&str="";
-struct Settings {ui_language:String, sonarmusic_search_type:String, last_youtube_save_format:String, sonarmusic_favorites:Vec<serde_json::Value>}
+fn record_explicit_cloud_deletions(_: &Settings,_: &Settings){}
+#[derive(Clone)] struct Settings {ui_language:String, sonarmusic_search_type:String, last_youtube_save_format:String, sonarmusic_favorites:Vec<serde_json::Value>}
 impl Settings {
  fn save(&self) {}
  fn load()->Self{Self{ui_language:"en".into(),sonarmusic_search_type:String::new(),last_youtube_save_format:"mp3".into(),sonarmusic_favorites:vec![]}}
 }
 #[derive(Clone)] struct AudioDescriptionLaunchContext;
+impl AudioDescriptionLaunchContext {fn open_with_input(&self,_:&Dialog,_:std::path::PathBuf){}}
+mod audio_description { pub fn menu_label()->String{"Describe".into()} }
 struct YoutubeSearchResult {title:String,url:String,is_collection:bool,duration:Option<String>}
 fn normalize_ui_language(s:&str)->String{s.into()}
 fn show_message_dialog(_: &Frame,_:&str,_:&str){}
@@ -53,7 +59,7 @@ struct YoutubeSearchProgressDialog;
 impl YoutubeSearchProgressDialog {fn destroy(self){}}
 struct YoutubeTranscriptionDownload {path:std::path::PathBuf}
 fn open_youtube_save_progress_dialog(_: &Dialog)->YoutubeSearchProgressDialog{YoutubeSearchProgressDialog}
-fn prompt_youtube_save_path(_: &Dialog,_:&str,_:&str)->Result<Option<std::path::PathBuf>,String>{Ok(None)}
+fn prompt_youtube_save_path(_: &Dialog,_:&str,_:&str,_:&str)->Result<Option<std::path::PathBuf>,String>{Ok(None)}
 fn show_message_subdialog(_: &Dialog,_:&str,_:&str){}
 fn youtube_save_completed_message(_: &std::path::Path)->String{String::new()}
 fn save_youtube_to_path(_:&str,_:&str,_:&str,path:std::path::PathBuf)->Result<std::path::PathBuf,String>{Ok(path)}
@@ -62,7 +68,7 @@ mod media_transcription {
  pub fn action_label()->String{"Transcribe video".into()}
  pub fn open_dialog_with_input(_: &wxdragon::prelude::Dialog,_:Option<std::path::PathBuf>){}
 }
-fn open_youtube_results_dialog_with_title(_: &Dialog,_:&Arc<Mutex<Settings>>,_:Vec<YoutubeSearchResult>,_:Option<()>,_:&AudioDescriptionLaunchContext,_:bool,_:&str){}
+fn open_youtube_results_dialog(_: &Dialog,_:&Arc<Mutex<Settings>>,_:Vec<YoutubeSearchResult>,_:Option<()>,_:&AudioDescriptionLaunchContext,_:bool,_:&str){}
 '''
 harness = harness.replace('PLAYBACK', (ROOT/'src/youtube_playback.rs').as_posix())
 harness = harness.replace('CORE', (ROOT/'src/sonarmusic.rs').as_posix())
@@ -74,11 +80,16 @@ main_source = (ROOT / 'src/main.rs').read_text(encoding='utf8')
 command_source = main_source[main_source.index('fn configure_youtube_mpv_command('):main_source.index('fn spawn_youtube_mpv(')]
 harness += r"""
 mod playback_command_tests {
-use crate::youtube_playback;
+use crate::{youtube_playback,dailyemotion};
+struct Settings {auto_media_bookmark:bool,show_video_during_playback:bool}
+thread_local!{static OPTIONS:std::cell::Cell<(bool,bool)>=const{std::cell::Cell::new((false,true))};}
+impl Settings {
+ fn load()->Self{let (auto_media_bookmark,show_video_during_playback)=OPTIONS.get();Self{auto_media_bookmark,show_video_during_playback}}
+}
 use std::path::{Path,PathBuf};
 use std::process::Command;
 const YOUTUBE_MPV_STREAM_FORMAT:&str="18/best[height<=360][ext=mp4]/best[height<=480]/best";
-const YOUTUBE_PLAYER_EXTRACTOR_ARGS:&str="youtube:player_client=android";
+
 mod podcast_player {pub fn bundled_mpv_executable_path()->Option<std::path::PathBuf>{None}}
 fn ytdlp_executable_path()->PathBuf {std::env::current_exe().unwrap()}
 fn media_bookmarks_enabled()->bool{false}
@@ -93,21 +104,49 @@ fn append_podcast_log(_:&str){}
 fn attach_mpv_accessibility_script(c:&mut Command,p:&Path){c.arg(format!("--script={}",p.display()));}
 fn is_youtube_url(s:&str)->bool{s.starts_with("https://www.youtube.com/")}
 fn mpv_watch_later_dir()->PathBuf{PathBuf::from("bookmarks")}
+fn bundled_ytdlp_candidate(_:&Path)->Option<PathBuf>{None}
 fn bundled_deno_candidate(_:&Path)->Option<PathBuf>{None}
 """ + command_source + r"""
+#[test] fn separated_streams_keep_bookmarks_and_respect_video_setting() {
+ for url in ["https://www.youtube.com/watch?v=4K6cvc27_CE","https://www.dailymotion.com/video/x123"] {
+  for video in [true,false] {
+   OPTIONS.set((true,video));
+   let mut media = youtube_playback::Media::from("stream");
+   media.audio = video.then(||"original".to_owned());
+   let mut c = Command::new("mpv");
+   configure_youtube_mpv_command_with_input(&mut c,url,"Title",None,Some(&media)).unwrap();
+   let args:Vec<_>=c.get_args().map(|a|a.to_str().unwrap()).collect();
+   assert_eq!(args[0],url);
+   assert!(args.contains(&"--script-opts-append=sonarpad-youtube-recovery-source=73747265616d"));
+   assert!(args.contains(&"--watch-later-options=start"));
+   assert_eq!(args.contains(&"--audio-file=original"),video);
+   assert_eq!(args.contains(&"--vid=no"),!video);
+  }
+ }
+ OPTIONS.set((false,true));
+}
 #[test] fn ordinary_youtube_keeps_watch_url() {
  let mut c=Command::new("mpv");configure_youtube_mpv_command(&mut c,"https://www.youtube.com/watch?v=4K6cvc27_CE","Title",None).unwrap();
  let args:Vec<_>=c.get_args().map(|a|a.to_string_lossy().into_owned()).collect();
  assert_eq!(args[0],"https://www.youtube.com/watch?v=4K6cvc27_CE");assert!(!args.iter().any(|a|a=="--ytdl=no"));
 }
 #[test] fn music_direct_keeps_accessibility_and_disables_extractor() {
- let mut c=Command::new("mpv");configure_youtube_mpv_command_with_input(&mut c,"https://www.youtube.com/watch?v=4K6cvc27_CE","Title",Some(Path::new("test.sock")),Some("https://rr1.googlevideo.com/videoplayback")).unwrap();
+ let mut c=Command::new("mpv");configure_youtube_mpv_command_with_input(&mut c,"https://www.youtube.com/watch?v=4K6cvc27_CE","Title",Some(Path::new("test.sock")),Some(&youtube_playback::Media::from("https://rr1.googlevideo.com/videoplayback"))).unwrap();
  let args:Vec<_>=c.get_args().map(|a|a.to_string_lossy().into_owned()).collect();
  assert_eq!(args[0],"https://rr1.googlevideo.com/videoplayback");
  for expected in ["--ytdl=no","--script=access.lua","--input-ipc-server=test.sock","--title=Sonarpad - Title","--aid=auto"] {assert!(args.iter().any(|a|a==expected),"missing {expected}");}
 }
 }
 """
+
+shared = r"""
+fn ytdlp_executable_path()->std::path::PathBuf{"yt-dlp".into()}
+fn ytdlp_command(p:&std::path::Path)->std::process::Command {std::process::Command::new(p)}
+fn configure_ytdlp_for_current_macos(_: &mut std::process::Command){}
+"""
+for module in ['direct_catalog','dailyemotion','youtube_save_attempt']:
+    shared += '#[path="'+(ROOT/'src'/f'{module}.rs').as_posix()+'"] mod '+module+';\n'
+harness += shared
 
 # Type-check the real GUI without linking wxWidgets into a headless test binary.
 # This also works on Windows hosts whose cached wxWidgets uses a different CRT.
@@ -117,7 +156,7 @@ subprocess.run(['cargo', 'check', '--offline', '--tests', '--manifest-path', str
 core_header = '#![allow(dead_code)]\nconst SONARPAD_ROUTE_CLIENT_TOKEN:&str="";\n'
 core_header += '#[path="' + (ROOT/'src/sonarmusic.rs').as_posix() + '"] mod sonarmusic;\n'
 core_header += '#[path="' + (ROOT/'src/youtube_playback.rs').as_posix() + '"] mod youtube_playback;\n'
-harness = core_header + harness[harness.index('mod playback_command_tests {'):]
+harness = core_header + "fn append_podcast_log(_: &str) {}\n" + harness[harness.index('mod playback_command_tests {'):]
 manifest = (WORK/'Cargo.toml').read_text(encoding='utf8').replace('wxdragon="0.9.18"\n','')
 (WORK/'Cargo.toml').write_text(manifest,encoding='utf8')
 (WORK/'src/lib.rs').write_bytes(harness.encode('utf8'))

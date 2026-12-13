@@ -33,6 +33,7 @@ class MacAudioDescriptionHostTests(unittest.TestCase):
             "audio_description_gemini_model",
             "audio_description_language",
             "audio_description_verbosity",
+            "audio_description_user_prompt",
             "audio_description_extended_pauses",
             "audio_description_recognize_characters",
             "audio_description_save_project",
@@ -46,6 +47,17 @@ class MacAudioDescriptionHostTests(unittest.TestCase):
         for field in required:
             with self.subTest(field=field):
                 self.assertIn(field, MAIN)
+
+    def test_gemini_instructions_are_remembered_on_close_without_starting(self):
+        start = AUDIO.index("fn open_create_dialog_impl(")
+        form = AUDIO[start:AUDIO.index("fn format_mmss", start)]
+        self.assertIn("user_prompt.set_accessibility_label(&prompt_label)", form)
+        self.assertIn("user_prompt.set_value(&saved.audio_description_user_prompt)", form)
+        self.assertIn("user_prompt: user_prompt.get_value().trim().to_owned()", form)
+        close = form[form.index("d.show_modal();"):]
+        edit = close.index("current.audio_description_user_prompt = user_prompt.get_value();")
+        self.assertLess(edit, close.index("current.save();"))
+        self.assertLess(close.index("current.save();"), close.index("d.destroy();"))
 
     def test_create_dialog_uses_windows_style_voice_settings_panel(self):
         create_start = AUDIO.index("fn open_create_dialog_impl(")

@@ -1,11 +1,14 @@
 Registro de cambios
 
-Versión 0.5.7 - 29 de noviembre de 2026
+Versión 0.5.7 - 13 de diciembre de 2026
 
 1. Cuando TMDB identifica una película o serie de animación, Sonarpad busca el título automáticamente en AniList. Las ilustraciones de los personajes ayudan a Gemini a reconocer quién aparece en escena. Si no hay una coincidencia fiable o faltan imágenes, la audiodescripción continúa como de costumbre.
 2. El menú Editar permite deshacer, rehacer, cortar, copiar, pegar y seleccionar todo.
 3. El menú de categorías de pódcast y las opciones de velocidad, tono y volumen de voz usan el idioma de la interfaz.
 4. En los ajustes puedes elegir finales de línea Unix (LF, predeterminado) o Windows (CRLF) para guardar texto. Al abrirlo se reconocen también los finales de línea de Windows y Mac clásico.
+5. La reproducción y las descargas vuelven a funcionar en SonarTube y SonarMusic.
+6. Se ha añadido DailyEmotion. Con la misma interfaz que SonarTube, puedes buscar vídeos y canales, añadirlos a favoritos y reproducir o descargar los vídeos.
+7. Al crear una audiodescripción, puedes dar instrucciones opcionales a Gemini, como «Describe sobre todo la ropa» o «Fíjate en las miradas que intercambian los personajes». Para un evento deportivo, prueba «Céntrate en las jugadas». También puedes pedir un lenguaje más sencillo o un tono menos formal. Deja el campo vacío para crear la audiodescripción como hasta ahora. Sonarpad recuerda las instrucciones al volver a abrir la aplicación, incluso si cierras la ventana sin iniciar la audiodescripción. Puedes modificarlas o borrarlas en cualquier momento.
 
 Versión 0.5.6 - 16 de noviembre de 2026
 

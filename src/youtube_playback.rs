@@ -4,6 +4,68 @@ use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct AudioTrack {
+    pub id: String,
+    pub language: String,
+    pub title: String,
+    pub url: String,
+    pub hls_url: Option<String>,
+    pub original: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Media {
+    pub primary: String,
+    pub audio: Option<String>,
+    pub title: String,
+    pub tracks: Vec<AudioTrack>,
+}
+
+impl From<&str> for Media {
+    fn from(url: &str) -> Self {
+        Self {
+            primary: url.to_owned(),
+            ..Self::default()
+        }
+    }
+}
+
+pub(crate) fn parse_hls_attributes(input: &str) -> Vec<(String, String)> {
+    let mut attributes = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    for (index, character) in input.char_indices() {
+        match character {
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => {
+                push_hls_attribute(&mut attributes, &input[start..index]);
+                start = index + character.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    push_hls_attribute(&mut attributes, &input[start..]);
+    attributes
+}
+
+fn push_hls_attribute(attributes: &mut Vec<(String, String)>, part: &str) {
+    let Some((key, value)) = part.split_once('=') else {
+        return;
+    };
+    attributes.push((
+        key.trim().to_ascii_uppercase(),
+        value.trim().trim_matches('"').to_string(),
+    ));
+}
+
+pub(crate) fn hls_attribute<'a>(attributes: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    attributes
+        .iter()
+        .find(|(attribute_key, _)| attribute_key.eq_ignore_ascii_case(key))
+        .map(|(_, value)| value.as_str())
+}
+
 pub fn direct_watch_url(input: &str, has_credentials: bool) -> Option<String> {
     if has_credentials {
         return None;
@@ -66,8 +128,8 @@ pub fn open_with_fallback(
     url: &str,
     cancel: &AtomicBool,
     cancelled: &str,
-    mut resolve: impl FnMut(Source, &str) -> Result<String, String>,
-    mut open: impl FnMut(Source, Option<&str>) -> Result<(), String>,
+    mut resolve: impl FnMut(Source, &str) -> Result<Media, String>,
+    mut open: impl FnMut(Source, Option<&Media>) -> Result<(), String>,
 ) -> Result<(), String> {
     let canonical = direct_watch_url(url, false);
     let mut last_error = String::new();
@@ -83,6 +145,9 @@ pub fn open_with_fallback(
             };
             match resolve(source, watch) {
                 Ok(url) => Some(url),
+                Err(error) if crate::sonarmusic::is_youtube_copyright_block(&error) => {
+                    return Err(error);
+                }
                 Err(error) => {
                     last_error = error;
                     continue;
@@ -92,7 +157,7 @@ pub fn open_with_fallback(
         if cancel.load(Ordering::SeqCst) {
             return Err(cancelled.into());
         }
-        match open(source, direct.as_deref()) {
+        match open(source, direct.as_ref()) {
             Ok(()) => return Ok(()),
             Err(error) => last_error = error,
         }
@@ -411,8 +476,9 @@ mod live_tests {
         let token = std::env::var("SONARMUSIC_LIVE_TOKEN").expect("live token required");
         for id in ["Jpz9AC_QJig", "4K6cvc27_CE", "JPl_XV3OuBU"] {
             let watch = format!("https://www.youtube.com/watch?v={id}");
-            let direct = crate::sonarmusic::resolve_playback(&watch).expect("internal resolver");
-            assert!(direct.starts_with("https://"));
+            let direct =
+                crate::sonarmusic::resolve_playback(&watch, true).expect("internal resolver");
+            assert!(direct.primary.starts_with("https://"));
             let php = super::resolve_php(&watch, &token).expect("PHP resolver");
             assert!(php.starts_with("https://"));
             println!("{id}: internal and PHP resolution passed");

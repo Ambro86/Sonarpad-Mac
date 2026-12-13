@@ -43,6 +43,37 @@ class YoutubeRecoveryTests(unittest.TestCase):
         script = Path(__file__).resolve().parents[2] / 'src/youtube_recovery.lua'
         self.lua.execute(script.read_text(encoding='utf-8'))
 
+    def test_language_change_reuses_original_without_restart(self):
+        self.lua.execute("""
+        local keys = {}
+        mp.add_forced_key_binding=function(key,name,fn) keys[key]=fn end
+        mp.set_property_number=function(k,v) properties[k]=v; return true end
+        mp.commandv=function(_,_,title) announced=title end
+        mp.command_native_async=function(command,callback)
+            table.insert(commands,command)
+            if command[2]=='expired' then callback(false); return end
+            properties.aid=2
+            callback(true)
+        end
+        package.preload['mp.utils']=function() return {parse_json=function()
+            return {{title='English',language='en',url='direct',hls_url='expired'},
+                    {title='Italiano',language='it',original=true,url='original'}}
+        end} end
+        properties.aid=1; properties.pause=true
+        messages['sonarpad-audio-tracks']('payload')
+        keys['Alt+a']()
+        assert(announced=='English' and properties.aid==2)
+        keys['Alt+A']()
+        assert(announced=='Italiano' and properties.aid==1)
+        keys['Alt+a']()
+        assert(announced=='English' and properties.aid==2)
+        """)
+        self.assertEqual(self.lua.eval('#commands'), 2)
+        self.assertEqual(self.lua.eval('commands[1][1]'), 'audio-add')
+        self.assertEqual(self.lua.eval('commands[2][2]'), 'direct')
+        self.assertEqual(self.lua.eval("properties['time-pos']"), 12)
+        self.assertTrue(self.lua.eval('properties.pause'))
+
     def test_stall_refresh_preserves_position_and_runtime(self):
         self.lua.execute("started(); advance(21); tick()")
         self.assertEqual(self.lua.eval('#commands'), 1)

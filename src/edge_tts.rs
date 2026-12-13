@@ -902,9 +902,20 @@ fn edge_message_path(message: &str) -> Option<&str> {
     edge_message_header(message, "Path")
 }
 
+#[derive(Debug)]
+pub struct EmptyEdgeAudio;
+
+impl std::fmt::Display for EmptyEdgeAudio {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Edge TTS empty audio after turn.end")
+    }
+}
+
+impl std::error::Error for EmptyEdgeAudio {}
+
 fn validate_complete_audio(audio: &[u8]) -> Result<()> {
     if audio.is_empty() {
-        return Err(anyhow!("Edge TTS empty audio after turn.end"));
+        return Err(anyhow!(EmptyEdgeAudio));
     }
     if audio.len() < EDGE_TTS_MIN_AUDIO_BYTES {
         return Err(anyhow!(

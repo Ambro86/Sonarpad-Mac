@@ -22,7 +22,7 @@ class MacStreamAudioDescriptionLaunchTests(unittest.TestCase):
         start = MAIN.index("let choice_audio_description = choice;")
         end = MAIN.index("let choice_favorite = choice;", start)
         block = MAIN[start:end]
-        self.assertIn('prompt_youtube_save_path(&dialog_audio_description, &result.title, "mp4")', block)
+        self.assertIn('prompt_youtube_save_path(&dialog_audio_description, title, &save_title, "mp4")', block)
         self.assertIn('save_youtube_to_path(&url, "mp4", &quality, output_path)', block)
         self.assertIn("open_youtube_save_progress_dialog", block)
 

@@ -327,9 +327,13 @@ impl Client {
         token: Option<&str>,
         page: usize,
     ) -> Result<Page, String> {
-        Page::parse(
-            &self.get(request.parameters(token, page))?,
-            request.collection(),
+        load_catalog(
+            request,
+            token,
+            page,
+            |cursor| crate::direct_catalog::music(request, cursor, &self.locale),
+            |cursor, index| self.get(request.parameters(cursor, index)),
+            |index| crate::direct_catalog::music_ytdlp(request, index),
         )
     }
     pub fn suggestions(&self, query: &str) -> Result<Vec<String>, String> {
@@ -348,6 +352,52 @@ impl Client {
             .map(str::to_owned)
             .collect())
     }
+}
+fn load_catalog(
+    request: &Request,
+    token: Option<&str>,
+    page: usize,
+    mut native: impl FnMut(Option<&str>) -> Result<Value, String>,
+    mut php: impl FnMut(Option<&str>, usize) -> Result<Value, String>,
+    mut ytdlp: impl FnMut(usize) -> Result<Value, String>,
+) -> Result<Page, String> {
+    // A continuation belongs to its provider. When switching to PHP,
+    // replay its earlier pages instead of submitting an internal cursor.
+    if token.is_none() || token.is_some_and(|t| t.starts_with("native:")) {
+        let raw = token.and_then(|t| t.strip_prefix("native:"));
+        if let Ok(data) = native(raw) {
+            let mut result = Page::parse(&data, request.collection())?;
+            result.next = result.next.map(|t| format!("native:{t}"));
+            return Ok(result);
+        }
+    }
+    if !token.is_some_and(|t| t.starts_with("ytdlp:")) {
+        let php_result = (|| {
+            let mut previous = token
+                .and_then(|t| t.strip_prefix("php:"))
+                .map(str::to_owned);
+            let replay = token.is_some_and(|t| t.starts_with("native:"));
+            let start = if replay { 1 } else { page.max(1) };
+            for index in start..=page.max(1) {
+                let mut result =
+                    Page::parse(&php(previous.as_deref(), index)?, request.collection())?;
+                if index == page.max(1) {
+                    result.next = result.next.map(|t| format!("php:{t}"));
+                    return Ok(result);
+                }
+                previous = Some(
+                    result
+                        .next
+                        .ok_or_else(|| "PHP pagination exhausted".to_string())?,
+                );
+            }
+            Err("PHP pagination unavailable".to_string())
+        })();
+        if let Ok(result) = php_result {
+            return Ok(result);
+        }
+    }
+    Page::parse(&ytdlp(page)?, request.collection())
 }
 pub fn locale_pair(locale: &str) -> (&str, &str) {
     match locale {
@@ -576,11 +626,16 @@ mod tests {
     #[test]
     fn full_album_link_has_explicit_label_without_changing_navigation() {
         let link = Item::parse(&json!({"id":"MPAD123", "kind":"collection",
-            "title":"Album", "browse_params":"albums"})).unwrap();
+            "title":"Album", "browse_params":"albums"}))
+        .unwrap();
         assert_eq!(link.display("it"), "Tutti gli album");
         assert_eq!(link.title, "Album");
-        assert!(link.browse_request().unwrap().parameters(None, 1)
-            .contains(&("params".into(), "albums".into())));
+        assert!(
+            link.browse_request()
+                .unwrap()
+                .parameters(None, 1)
+                .contains(&("params".into(), "albums".into()))
+        );
         let album = Item::parse(&json!({"id":"MPRE123", "kind":"album", "title":"Album"})).unwrap();
         assert!(!album.display("it").contains("Tutti"));
     }
@@ -726,9 +781,35 @@ mod tests {
     }
 }
 
-/// Resolve only progressive video+audio streams. Other formats keep the existing
-/// yt-dlp path; never hand a video-only stream to the player.
-pub fn resolve_playback(watch_url: &str) -> Result<String, String> {
+const PLAYER_ENDPOINT: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false&key=AIzaSyA8eiZmM1FaDVjRy-df2KTyQ_vfUWA8808";
+fn vision_player(id: &str, lang: &str, visitor: &str) -> Option<Value> {
+    const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+    static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+    let client = CLIENT.get_or_init(reqwest::blocking::Client::new);
+    let data: Value = client.post(PLAYER_ENDPOINT)
+        .timeout(Duration::from_secs(5)).header("User-Agent", UA)
+        .json(&serde_json::json!({"context":{"client":{"hl":lang,"gl":"US","visitorData":visitor,"clientName":"VISIONOS","clientVersion":"1.02",
+            "deviceMake":"Apple","deviceModel":"RealityDevice17,1","userAgent":UA,"osName":"visionOS","osVersion":"26.5.23O471"}},
+            "videoId":id,"playbackContext":{"contentPlaybackContext":{"html5Preference":"HTML5_PREF_WANTS"}},"contentCheckOk":true,"racyCheckOk":true}))
+        .send().ok()?.error_for_status().ok()?.json().ok()?;
+    Some(data)
+}
+
+fn is_youtube_media_url(url: &reqwest::Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url
+            .host_str()
+            .is_some_and(|h| h.ends_with(".googlevideo.com"))
+}
+
+fn player_for_watch_url(
+    watch_url: &str,
+    video: bool,
+    max_height: Option<u64>,
+    playback: bool,
+) -> Result<Media, String> {
     let url = reqwest::Url::parse(watch_url).map_err(|_| "Invalid watch URL")?;
     if url.host_str() != Some("www.youtube.com") || url.path() != "/watch" {
         return Err("Unsupported watch URL".into());
@@ -739,18 +820,135 @@ pub fn resolve_playback(watch_url: &str) -> Result<String, String> {
         .map(|(_, value)| value.into_owned())
         .filter(|id| valid_video_id(id))
         .ok_or("Invalid video ID")?;
+    resolve_player(&id, video, max_height, playback)
+}
+
+use crate::youtube_playback::{AudioTrack, Media, hls_attribute, parse_hls_attributes};
+
+pub fn resolve_playback(watch_url: &str, video: bool) -> Result<Media, String> {
+    player_for_watch_url(watch_url, video, Some(480), true)
+}
+
+pub fn resolve_download(
+    watch_url: &str,
+    video: bool,
+    max_height: Option<u64>,
+) -> Result<Media, String> {
+    player_for_watch_url(watch_url, video, max_height, false)
+}
+
+pub(crate) fn is_youtube_copyright_block(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    lower.contains("claimed content")
+        || lower.contains("copyright claim")
+        || (lower.contains("contains content from") && lower.contains("blocked"))
+}
+
+fn youtube_copyright_player_error(data: &Value) -> Option<String> {
+    if data["playabilityStatus"]["status"] == "OK" {
+        return None;
+    }
+    let reason = data["playabilityStatus"]["reason"].as_str()?;
+    is_youtube_copyright_block(reason).then(|| reason.to_owned())
+}
+
+fn resolve_player(
+    id: &str,
+    video: bool,
+    max_height: Option<u64>,
+    playback: bool,
+) -> Result<Media, String> {
     static HTTP: OnceLock<reqwest::blocking::Client> = OnceLock::new();
     let client = HTTP.get_or_init(reqwest::blocking::Client::new);
-    let data: Value = client.post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false&key=AIzaSyA8eiZmM1FaDVjRy-df2KTyQ_vfUWA8808")
-        .timeout(Duration::from_secs(10))
-        .header("User-Agent", "com.google.android.youtube/21.29.366 (Linux; U; Android 16; en_US; SM-S908E Build/TP1A.220624.014) gzip")
-        .header("X-YouTube-Client-Name", "3")
-        .header("X-YouTube-Client-Version", "21.29.366")
-        .json(&serde_json::json!({"context":{"client":{"hl":"en","gl":"US","clientName":"ANDROID","clientVersion":"21.29.366","androidSdkVersion":33,"osName":"Android","osVersion":"16","platform":"MOBILE"}},"videoId":id,"playbackContext":{"contentPlaybackContext":{"html5Preference":"HTML5_PREF_WANTS"}},"contentCheckOk":true,"racyCheckOk":true}))
-        .send().map_err(|_| "Direct resolver network failure")?
-        .error_for_status().map_err(|_| "Direct resolver HTTP failure")?
-        .json().map_err(|_| "Direct resolver invalid response")?;
-    playback_url(&data)
+    let mut visitor = None;
+    {
+        // Bootstrap visitor data with VISIONOS itself, without trying Android first.
+        for _ in 0..2 {
+            let Some(data) = vision_player(id, "en", visitor.as_deref().unwrap_or("")) else {
+                break;
+            };
+            if let Some(reason) = youtube_copyright_player_error(&data) {
+                return Err(reason);
+            }
+            if let Ok(media) = native_streams(&data, video, max_height, playback) {
+                crate::append_podcast_log("YouTube direct player client: VISIONOS 1.02");
+                return Ok(media);
+            }
+            visitor = data["responseContext"]["visitorData"]
+                .as_str()
+                .map(str::to_owned);
+            if visitor.is_none() {
+                break;
+            }
+        }
+        crate::append_podcast_log(
+            "YouTube direct player VISIONOS failed; trying Android fallbacks",
+        );
+    }
+    let clients = [
+        (
+            "ANDROID",
+            "21.49.128",
+            "3",
+            "com.google.android.youtube/21.49.128 (Linux; U; Android 15; en_US; SM-S928B Build/AP3A.240905.015.A2) gzip",
+            serde_json::json!({"androidSdkVersion":35,"osName":"Android","osVersion":"15","platform":"MOBILE"}),
+        ),
+        (
+            "ANDROID_VR",
+            "1.65.10",
+            "28",
+            "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12; en_US; Oculus Quest 3; Build/SQ3A.220605.009.A1; Cronet/132.0.6808.3)",
+            serde_json::json!({"deviceMake":"Oculus","deviceModel":"Quest 3","androidSdkVersion":32,"osName":"Android","osVersion":"12"}),
+        ),
+        (
+            "IOS_PRODUCER",
+            "0.147.945",
+            "92",
+            "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+            serde_json::json!({"deviceMake":"Apple","deviceModel":"iPhone16,2","osName":"iPhone","osVersion":"18.3.2.22D82","userAgent":"com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"}),
+        ),
+    ];
+    let mut last_error = "Direct playback unavailable".to_owned();
+    for (name, version, client_id, user_agent, mut context) in clients {
+        context["hl"] = Value::from("en");
+        context["gl"] = Value::from("US");
+        context["clientName"] = Value::from(name);
+        context["clientVersion"] = Value::from(version);
+        let response = client
+            .post(PLAYER_ENDPOINT)
+            // Playback must reach the next client promptly if this one stalls.
+            .timeout(Duration::from_secs(3))
+            .header("User-Agent", user_agent)
+            .header("X-YouTube-Client-Name", client_id)
+            .header("X-YouTube-Client-Version", version)
+            .json(&serde_json::json!({"context":{"client":context},"videoId":id,"playbackContext":{"contentPlaybackContext":{"html5Preference":"HTML5_PREF_WANTS"}},"contentCheckOk":true,"racyCheckOk":true}))
+            .send()
+            .map_err(|_| "Direct resolver network failure")
+            .and_then(|response| response.error_for_status().map_err(|_| "Direct resolver HTTP failure"))
+            .and_then(|response| response.json::<Value>().map_err(|_| "Direct resolver invalid response"));
+        match response {
+            Ok(data) => {
+                if let Some(reason) = youtube_copyright_player_error(&data) {
+                    return Err(reason);
+                }
+                let usable = native_streams(&data, video, max_height, playback);
+                match usable {
+                    Ok(media) => {
+                        crate::append_podcast_log(&format!(
+                            "YouTube direct player client: {name} {version}"
+                        ));
+                        return Ok(media);
+                    }
+                    Err(error) => last_error = error,
+                }
+            }
+            Err(error) => last_error = error.to_owned(),
+        }
+        crate::append_podcast_log(&format!(
+            "YouTube direct player {name} failed: {last_error}"
+        ));
+    }
+    Err(last_error)
 }
 
 fn playback_url(data: &Value) -> Result<String, String> {
@@ -790,6 +988,334 @@ fn playback_url(data: &Value) -> Result<String, String> {
         .ok_or("No compatible direct stream".into())
 }
 
+fn original_audio_track_id(data: &Value) -> Option<&str> {
+    data["streamingData"]["adaptiveFormats"]
+        .as_array()?
+        .iter()
+        .filter_map(|format| format.get("audioTrack"))
+        .filter(|track| track["id"].is_string())
+        .max_by_key(|track| {
+            (
+                track["displayName"]
+                    .as_str()
+                    .is_some_and(|name| name.to_ascii_lowercase().contains("original")),
+                !track["isAutoDubbed"].as_bool().unwrap_or(false),
+                track["audioIsDefault"].as_bool().unwrap_or(false),
+            )
+        })
+        .and_then(|track| track["id"].as_str())
+}
+
+fn hls_master(data: &Value) -> Option<reqwest::Url> {
+    reqwest::Url::parse(data["streamingData"]["hlsManifestUrl"].as_str()?)
+        .ok()
+        .filter(is_youtube_media_url)
+}
+
+// Use the same response and playlist for playback and language switching.
+// A second player request may advertise a different set of tracks.
+fn audio_tracks(data: &Value, playlist: Option<(&reqwest::Url, &str)>) -> Vec<AudioTrack> {
+    let mut tracks = Vec::<AudioTrack>::new();
+    let preferred = original_audio_track_id(data);
+    for f in data["streamingData"]["adaptiveFormats"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let t = &f["audioTrack"];
+        let Some(id) = t["id"].as_str() else { continue };
+        if !f["mimeType"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("audio/"))
+        {
+            continue;
+        }
+        let Some(url) = f["url"]
+            .as_str()
+            .filter(|s| reqwest::Url::parse(s).is_ok_and(|u| is_youtube_media_url(&u)))
+        else {
+            continue;
+        };
+        if tracks.iter().any(|a| a.id == id) {
+            continue;
+        }
+        let language = id.split('.').next().unwrap_or(id);
+        tracks.push(AudioTrack {
+            id: id.into(),
+            language: language.into(),
+            title: t["displayName"].as_str().unwrap_or(language).into(),
+            url: url.into(),
+            hls_url: None,
+            original: preferred == Some(id),
+        });
+    }
+    if let Some((master, text)) = playlist {
+        for line in text
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("#EXT-X-MEDIA:"))
+        {
+            let attrs = parse_hls_attributes(line);
+            if hls_attribute(&attrs, "TYPE") != Some("AUDIO") {
+                continue;
+            }
+            let Some(id) = hls_attribute(&attrs, "YT-EXT-AUDIO-CONTENT-ID") else {
+                continue;
+            };
+            let Some(url) = hls_attribute(&attrs, "URI")
+                .and_then(|u| master.join(u).ok())
+                .filter(is_youtube_media_url)
+            else {
+                continue;
+            };
+            if let Some(track) = tracks.iter_mut().find(|t| t.id == id) {
+                track.hls_url.get_or_insert_with(|| url.to_string());
+            } else {
+                let lang = hls_attribute(&attrs, "LANGUAGE").unwrap_or(id);
+                let name = hls_attribute(&attrs, "NAME").unwrap_or(lang);
+                tracks.push(AudioTrack {
+                    id: id.into(),
+                    language: lang.into(),
+                    title: name.into(),
+                    url: url.into(),
+                    hls_url: None,
+                    original: preferred.map_or_else(
+                        || name.to_ascii_lowercase().contains("original"),
+                        |x| x == id,
+                    ),
+                });
+            }
+        }
+    }
+    tracks
+}
+
+fn native_streams(
+    data: &Value,
+    video: bool,
+    max_height: Option<u64>,
+    playback: bool,
+) -> Result<Media, String> {
+    if data["playabilityStatus"]["status"] != "OK" || data["videoDetails"]["isLiveContent"] == true
+    {
+        return Err("Direct playback unavailable".into());
+    }
+    let master = hls_master(data);
+    let playlist = master.as_ref().and_then(|url| {
+        static HTTP: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+        HTTP.get_or_init(reqwest::blocking::Client::new)
+            .get(url.clone())
+            .timeout(Duration::from_secs(6))
+            .send()
+            .ok()?
+            .error_for_status()
+            .ok()?
+            .text()
+            .ok()
+    });
+    let hls = master.as_ref().zip(playlist.as_deref());
+    let streams = hls.and_then(|(url, text)| {
+        youtube_hls_playback_urls(url, text, video, max_height, original_audio_track_id(data))
+    });
+    let (primary, audio) = match streams {
+        Some(pair) => pair,
+        None => adaptive_streams(data, video, max_height, playback)?,
+    };
+    let tracks = if playback {
+        audio_tracks(data, hls)
+    } else {
+        Vec::new()
+    };
+    Ok(Media {
+        primary,
+        audio,
+        title: string(&data["videoDetails"], "title"),
+        tracks,
+    })
+}
+
+/// Resolve the AUDIO group referenced by the chosen video rendition. Passing
+/// the master to mpv can select a video program without selecting its audio.
+fn youtube_hls_playback_urls(
+    master: &reqwest::Url,
+    playlist: &str,
+    video: bool,
+    max_height: Option<u64>,
+    preferred_audio_id: Option<&str>,
+) -> Option<(String, Option<String>)> {
+    let mut audio_groups = std::collections::HashMap::new();
+    let mut renditions = Vec::new();
+    let mut lines = playlist.lines().map(str::trim).peekable();
+    while let Some(line) = lines.next() {
+        if let Some(attrs) = line.strip_prefix("#EXT-X-MEDIA:") {
+            let attrs = parse_hls_attributes(attrs);
+            if hls_attribute(&attrs, "TYPE") != Some("AUDIO") {
+                continue;
+            }
+            if let (Some(group), Some(uri)) = (
+                hls_attribute(&attrs, "GROUP-ID"),
+                hls_attribute(&attrs, "URI"),
+            ) && let Ok(url) = master.join(uri)
+                && is_youtube_media_url(&url)
+            {
+                let rank = (
+                    preferred_audio_id.is_some_and(|id| {
+                        hls_attribute(&attrs, "YT-EXT-AUDIO-CONTENT-ID") == Some(id)
+                    }),
+                    hls_attribute(&attrs, "NAME")
+                        .is_some_and(|name| name.to_ascii_lowercase().contains("original")),
+                    hls_attribute(&attrs, "DEFAULT") == Some("YES"),
+                );
+                let entry = audio_groups
+                    .entry(group.to_owned())
+                    .or_insert((rank, url.to_string()));
+                if rank > entry.0 {
+                    *entry = (rank, url.to_string());
+                }
+            }
+        } else if let Some(attrs) = line.strip_prefix("#EXT-X-STREAM-INF:") {
+            let attrs = parse_hls_attributes(attrs);
+            let group = hls_attribute(&attrs, "AUDIO");
+            let height = hls_attribute(&attrs, "RESOLUTION")
+                .and_then(|r| r.split_once('x'))
+                .and_then(|(_, h)| h.parse::<u64>().ok());
+            if let (Some(group), Some(height), Some(uri)) = (group, height, lines.next())
+                && let Ok(url) = master.join(uri)
+                && is_youtube_media_url(&url)
+            {
+                let avc = hls_attribute(&attrs, "CODECS").is_some_and(|c| c.contains("avc1"));
+                let bitrate = hls_attribute(&attrs, "BANDWIDTH")
+                    .and_then(|b| b.parse::<u64>().ok())
+                    .unwrap_or(0);
+                renditions.push((
+                    (
+                        max_height.is_none_or(|limit| height <= limit),
+                        avc,
+                        if max_height.is_none_or(|limit| height <= limit) {
+                            height
+                        } else {
+                            u64::MAX - height
+                        },
+                        bitrate,
+                    ),
+                    url.to_string(),
+                    group.to_owned(),
+                ));
+            }
+        }
+    }
+    let (_, video_url, audio_url) = renditions
+        .into_iter()
+        .filter_map(|(rank, url, group)| {
+            audio_groups
+                .get(&group)
+                .map(|(_, audio)| (rank, url, audio.clone()))
+        })
+        .max_by_key(|(rank, _, _)| *rank)?;
+    Some(if video {
+        (video_url, Some(audio_url))
+    } else {
+        (audio_url, None)
+    })
+}
+
+/// Reuse complete renditions when showing video; adaptive audio can play alone
+/// or accompany a video-only rendition through mpv's existing external-audio path.
+#[cfg(test)]
+fn playback_streams(data: &Value, video: bool) -> Result<(String, Option<String>), String> {
+    adaptive_streams(data, video, Some(480), true)
+}
+
+fn adaptive_streams(
+    data: &Value,
+    video: bool,
+    max_height: Option<u64>,
+    prefer_progressive: bool,
+) -> Result<(String, Option<String>), String> {
+    if data["playabilityStatus"]["status"] != "OK" || data["videoDetails"]["isLiveContent"] == true
+    {
+        return Err("Direct playback unavailable".into());
+    }
+    if video
+        && original_audio_track_id(data).is_none()
+        && prefer_progressive
+        && let Ok(url) = playback_url(data)
+    {
+        return Ok((url, None));
+    }
+    let formats = data["streamingData"]["adaptiveFormats"].as_array();
+    let valid = |f: &&Value| {
+        f["url"]
+            .as_str()
+            .is_some_and(|url| reqwest::Url::parse(url).is_ok_and(|url| is_youtube_media_url(&url)))
+    };
+    let preferred_audio_id = original_audio_track_id(data);
+    let audio = formats
+        .into_iter()
+        .flatten()
+        .filter(valid)
+        .filter(|f| {
+            f["mimeType"]
+                .as_str()
+                .is_some_and(|mime| mime.starts_with("audio/"))
+        })
+        .max_by_key(|f| {
+            (
+                preferred_audio_id.is_some_and(|id| f["audioTrack"]["id"].as_str() == Some(id)),
+                f["audioTrack"]["audioIsDefault"].as_bool().unwrap_or(false),
+                f["mimeType"]
+                    .as_str()
+                    .is_some_and(|mime| mime.starts_with("audio/mp4")),
+                f["bitrate"].as_u64().unwrap_or(0),
+            )
+        })
+        .and_then(|f| f["url"].as_str());
+    if !video {
+        return audio
+            .map(|url| (url.to_owned(), None))
+            .or_else(|| playback_url(data).ok().map(|url| (url, None)))
+            .ok_or_else(|| "No compatible direct audio stream".into());
+    }
+    let video_url = formats
+        .into_iter()
+        .flatten()
+        .filter(valid)
+        .filter(|f| {
+            f["mimeType"]
+                .as_str()
+                .is_some_and(|mime| mime.starts_with("video/"))
+        })
+        .max_by_key(|f| {
+            let height = f["height"].as_u64().unwrap_or(u64::MAX);
+            (
+                max_height.is_none_or(|limit| height <= limit),
+                f["mimeType"]
+                    .as_str()
+                    .is_some_and(|mime| mime.starts_with("video/mp4")),
+                if max_height.is_none_or(|limit| height <= limit) {
+                    height
+                } else {
+                    u64::MAX - height
+                },
+                f["bitrate"].as_u64().unwrap_or(0),
+            )
+        })
+        .and_then(|f| f["url"].as_str());
+    // A muxed stream may have a dubbed default. Override it with the original
+    // audio even if there is no separate video-only rendition.
+    if preferred_audio_id.is_some()
+        && video_url.is_none()
+        && let Some(audio) = audio
+        && let Ok(url) = playback_url(data)
+    {
+        return Ok((url, Some(audio.into())));
+    }
+    video_url
+        .zip(audio)
+        .map(|(video, audio)| (video.to_owned(), Some(audio.to_owned())))
+        .or_else(|| playback_url(data).ok().map(|url| (url, None)))
+        .ok_or_else(|| "No compatible direct video and audio streams".into())
+}
+
 #[cfg(test)]
 mod playback_tests {
     use super::*;
@@ -797,6 +1323,23 @@ mod playback_tests {
     fn data() -> Value {
         json!({"playabilityStatus":{"status":"OK"},"streamingData":{"formats":[{"itag":18,"height":360,"audioQuality":"AUDIO_QUALITY_MEDIUM","mimeType":"video/mp4","url":"https://rr1.googlevideo.com/videoplayback?test=1"}]}})
     }
+    #[test]
+    fn copyright_claim_is_preserved_without_rejecting_client_specific_failures() {
+        let reason = "It was blocked due to the claimed content by Outnow 1.";
+        let blocked = json!({"playabilityStatus":{"status":"UNPLAYABLE","reason":reason}});
+        assert_eq!(
+            youtube_copyright_player_error(&blocked).as_deref(),
+            Some(reason)
+        );
+        assert!(youtube_copyright_player_error(&json!({"playabilityStatus":{"status":"UNPLAYABLE","reason":"This video is not available"}})).is_none());
+        assert!(
+            youtube_copyright_player_error(
+                &json!({"playabilityStatus":{"status":"OK","reason":reason}})
+            )
+            .is_none()
+        );
+    }
+
     #[test]
     fn progressive_stream() {
         assert!(playback_url(&data()).is_ok());
@@ -846,9 +1389,324 @@ mod playback_tests {
             .is_err()
         );
     }
+    fn adaptive_data() -> Value {
+        json!({"playabilityStatus":{"status":"OK"},"streamingData":{"adaptiveFormats":[
+            {"itag":140,"mimeType":"audio/mp4","bitrate":128000,"url":"https://rr1.googlevideo.com/audio"},
+            {"itag":135,"mimeType":"video/mp4","height":480,"url":"https://rr1.googlevideo.com/video"}
+        ]}})
+    }
+    #[test]
+    fn adaptive_audio_plays_without_video() {
+        let (url, audio) = playback_streams(&adaptive_data(), false).unwrap();
+        assert_eq!(url, "https://rr1.googlevideo.com/audio");
+        assert!(audio.is_none());
+    }
+    #[test]
+    fn adaptive_video_keeps_external_audio() {
+        let (url, audio) = playback_streams(&adaptive_data(), true).unwrap();
+        assert_eq!(url, "https://rr1.googlevideo.com/video");
+        assert_eq!(audio.as_deref(), Some("https://rr1.googlevideo.com/audio"));
+    }
+    #[test]
+    fn adaptive_video_requires_both_tracks() {
+        let mut d = adaptive_data();
+        d["streamingData"]["adaptiveFormats"][0]["url"] = Value::Null;
+        assert!(playback_streams(&d, true).is_err());
+        assert!(playback_streams(&d, false).is_err());
+    }
+    #[test]
+    fn audio_only_does_not_require_a_video_format() {
+        let mut d = adaptive_data();
+        d["streamingData"]["adaptiveFormats"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        assert!(playback_streams(&d, false).is_ok());
+        assert!(playback_streams(&d, true).is_err());
+    }
+    #[test]
+    fn adaptive_streams_reject_untrusted_urls_and_live() {
+        let mut d = adaptive_data();
+        d["streamingData"]["adaptiveFormats"][0]["url"] =
+            json!("https://googlevideo.com.evil.test/audio");
+        assert!(playback_streams(&d, false).is_err());
+        assert!(playback_streams(&d, true).is_err());
+        d = adaptive_data();
+        d["videoDetails"]["isLiveContent"] = json!(true);
+        assert!(playback_streams(&d, false).is_err());
+        assert!(playback_streams(&d, true).is_err());
+    }
+    #[test]
+    fn native_hls_matches_audio_group_and_plays_audio_alone() {
+        let master = reqwest::Url::parse("https://manifest.googlevideo.com/master.m3u8").unwrap();
+        let playlist = r#"#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="low",DEFAULT=YES,URI="https://rr1.googlevideo.com/low-audio.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="high",DEFAULT=YES,URI="https://rr1.googlevideo.com/high-audio.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=200000,CODECS="avc1,mp4a",RESOLUTION=320x240,AUDIO="low"
+https://rr1.googlevideo.com/240.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=500000,CODECS="avc1,mp4a",RESOLUTION=480x360,AUDIO="high"
+https://rr1.googlevideo.com/360.m3u8
+"#;
+        let (url, audio) =
+            youtube_hls_playback_urls(&master, playlist, true, Some(480), None).unwrap();
+        assert_eq!(url, "https://rr1.googlevideo.com/360.m3u8");
+        assert_eq!(
+            audio.as_deref(),
+            Some("https://rr1.googlevideo.com/high-audio.m3u8")
+        );
+        let (url, audio) =
+            youtube_hls_playback_urls(&master, playlist, false, Some(480), None).unwrap();
+        assert_eq!(url, "https://rr1.googlevideo.com/high-audio.m3u8");
+        assert!(audio.is_none());
+        assert!(
+            youtube_hls_playback_urls(
+                &master,
+                &playlist
+                    .replace(
+                        "https://rr1.googlevideo.com/high-audio.m3u8",
+                        "https://evil.test/audio.m3u8"
+                    )
+                    .replace(
+                        "https://rr1.googlevideo.com/low-audio.m3u8",
+                        "http://rr1.googlevideo.com/audio.m3u8"
+                    ),
+                true,
+                Some(480),
+                None
+            )
+            .is_none()
+        );
+    }
+    #[test]
+    fn download_resolution_keeps_full_quality_or_requested_limit() {
+        let master = reqwest::Url::parse("https://manifest.googlevideo.com/master.m3u8").unwrap();
+        let playlist = r#"#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",DEFAULT=YES,URI="https://rr1.googlevideo.com/audio.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=200000,CODECS="avc1,mp4a",RESOLUTION=640x360,AUDIO="a"
+https://rr1.googlevideo.com/360.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=500000,CODECS="avc1,mp4a",RESOLUTION=1920x1080,AUDIO="a"
+https://rr1.googlevideo.com/1080.m3u8
+"#;
+        assert!(
+            youtube_hls_playback_urls(&master, playlist, true, None, None)
+                .unwrap()
+                .0
+                .ends_with("1080.m3u8")
+        );
+        assert!(
+            youtube_hls_playback_urls(&master, playlist, true, Some(720), None)
+                .unwrap()
+                .0
+                .ends_with("360.m3u8")
+        );
+        let mut d = adaptive_data();
+        d["streamingData"]["adaptiveFormats"].as_array_mut().unwrap().push(json!({"mimeType":"video/mp4","height":1080,"url":"https://rr1.googlevideo.com/1080"}));
+        assert!(
+            adaptive_streams(&d, true, None, false)
+                .unwrap()
+                .0
+                .ends_with("1080")
+        );
+        assert_eq!(
+            adaptive_streams(&d, true, Some(480), false).unwrap().0,
+            "https://rr1.googlevideo.com/video"
+        );
+    }
+    #[test]
+    fn original_audio_wins_over_first_or_default_auto_dub() {
+        let master = reqwest::Url::parse("https://manifest.googlevideo.com/master.m3u8").unwrap();
+        let playlist = r#"#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="234",LANGUAGE="en-US",NAME="English - dubbed-auto",YT-EXT-AUDIO-CONTENT-ID="en-US.10",DEFAULT=NO,URI="https://rr1.googlevideo.com/english.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="234",LANGUAGE="it",NAME="Italiano - original",YT-EXT-AUDIO-CONTENT-ID="it.4",DEFAULT=NO,URI="https://rr1.googlevideo.com/italian.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=500000,CODECS="avc1,mp4a",RESOLUTION=640x360,AUDIO="234"
+https://rr1.googlevideo.com/video.m3u8
+"#;
+        let mut data = adaptive_data();
+        data["streamingData"]["adaptiveFormats"] = json!([
+            {"mimeType":"audio/mp4", "url":"https://rr1.googlevideo.com/english", "audioTrack":{"id":"en-US.10","displayName":"English (US)","isAutoDubbed":true,"audioIsDefault":true}},
+            {"mimeType":"audio/mp4", "url":"https://rr1.googlevideo.com/italian", "audioTrack":{"id":"it.4","displayName":"Italian original","audioIsDefault":false}}
+        ]);
+        assert_eq!(original_audio_track_id(&data), Some("it.4"));
+        let tracks = audio_tracks(&data, Some((&master, playlist)));
+        assert_eq!(tracks.len(), 2);
+        assert!(tracks[1].original && !tracks[0].original);
+        assert_eq!(
+            tracks[1].hls_url.as_deref(),
+            Some("https://rr1.googlevideo.com/italian.m3u8")
+        );
+        assert_eq!(
+            adaptive_streams(&data, false, None, false).unwrap().0,
+            "https://rr1.googlevideo.com/italian"
+        );
+        for video in [false, true] {
+            let (url, audio) = youtube_hls_playback_urls(
+                &master,
+                playlist,
+                video,
+                None,
+                original_audio_track_id(&data),
+            )
+            .unwrap();
+            assert_eq!(
+                audio.as_deref().unwrap_or(&url),
+                "https://rr1.googlevideo.com/italian.m3u8"
+            );
+        }
+        // Metadata ID still wins if the localized playlist label has no 'original' suffix.
+        let localized = playlist.replace("Italiano - original", "Italiano");
+        assert_eq!(
+            youtube_hls_playback_urls(&master, &localized, false, None, Some("it.4"))
+                .unwrap()
+                .0,
+            "https://rr1.googlevideo.com/italian.m3u8"
+        );
+        let english_original = playlist
+            .replace("English - dubbed-auto", "English - original")
+            .replace("Italiano - original", "Italiano - dubbed-auto");
+        assert_eq!(
+            youtube_hls_playback_urls(&master, &english_original, false, None, Some("en-US.10"))
+                .unwrap()
+                .0,
+            "https://rr1.googlevideo.com/english.m3u8"
+        );
+    }
+    #[test]
+    fn complete_video_remains_supported() {
+        let (url, audio) = playback_streams(&data(), true).unwrap();
+        assert!(url.contains("videoplayback"));
+        assert!(audio.is_none());
+    }
     #[test]
     fn invalid_watch_url() {
-        assert!(resolve_playback("https://example.org/watch?v=4K6cvc27_CE").is_err());
+        assert!(resolve_playback("https://example.org/watch?v=4K6cvc27_CE", true).is_err());
+    }
+}
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod catalog_fallback_tests {
+    use super::*;
+    use serde_json::json;
+    fn result() -> Value {
+        json!({"ok":true,"items":[{"kind":"song","id":"4K6cvc27_CE","video_id":"4K6cvc27_CE"}],"next_token":"next"})
+    }
+    fn request() -> Request {
+        Request::search("Pink Floyd", "song").unwrap()
+    }
+    #[test]
+    fn native_success_does_not_contact_other_providers() {
+        let p = load_catalog(
+            &request(),
+            None,
+            1,
+            |t| {
+                assert!(t.is_none());
+                Ok(result())
+            },
+            |_, _| panic!(),
+            |_| panic!(),
+        )
+        .unwrap();
+        assert_eq!(p.next.as_deref(), Some("native:next"));
+    }
+    #[test]
+    fn native_failure_uses_php() {
+        let p = load_catalog(
+            &request(),
+            None,
+            1,
+            |_| Err("offline".into()),
+            |t, p| {
+                assert!(t.is_none());
+                assert_eq!(p, 1);
+                Ok(result())
+            },
+            |_| panic!(),
+        )
+        .unwrap();
+        assert_eq!(p.next.as_deref(), Some("php:next"));
+    }
+    #[test]
+    fn both_failures_use_ytdlp() {
+        let p = load_catalog(
+            &request(),
+            None,
+            1,
+            |_| Err("offline".into()),
+            |_, _| Err("offline".into()),
+            |p| {
+                assert_eq!(p, 1);
+                Ok(result())
+            },
+        )
+        .unwrap();
+        assert_eq!(p.items.len(), 1);
+    }
+    #[test]
+    fn php_cursor_never_reaches_native() {
+        load_catalog(
+            &request(),
+            Some("php:opaque"),
+            2,
+            |_| panic!(),
+            |t, p| {
+                assert_eq!(t, Some("opaque"));
+                assert_eq!(p, 2);
+                Ok(result())
+            },
+            |_| panic!(),
+        )
+        .unwrap();
+    }
+    #[test]
+    fn native_failure_replays_php_without_native_cursor() {
+        let mut calls = 0;
+        load_catalog(
+            &request(),
+            Some("native:albums:private"),
+            3,
+            |t| {
+                assert_eq!(t, Some("albums:private"));
+                Err("offline".into())
+            },
+            |t, p| {
+                calls += 1;
+                assert_eq!(p, calls);
+                assert_eq!(t, if p == 1 { None } else { Some("next") });
+                Ok(result())
+            },
+            |_| panic!(),
+        )
+        .unwrap();
+        assert_eq!(calls, 3);
+    }
+    #[test]
+    fn ytdlp_cursor_stays_with_ytdlp() {
+        load_catalog(
+            &request(),
+            Some("ytdlp:2"),
+            2,
+            |_| panic!(),
+            |_, _| panic!(),
+            |p| {
+                assert_eq!(p, 2);
+                Ok(result())
+            },
+        )
+        .unwrap();
+    }
+    #[test]
+    fn all_failed_returns_error() {
+        assert!(
+            load_catalog(
+                &request(),
+                None,
+                1,
+                |_| Err("offline".into()),
+                |_, _| Err("offline".into()),
+                |_| Err("offline".into())
+            )
+            .is_err()
+        );
     }
 }
 

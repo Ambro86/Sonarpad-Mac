@@ -1,4 +1,5 @@
 {
+  "audio_description.user_prompt": "Hinweise für Gemini (optional)",
   "audio_description.tmdb.title": "Film oder Serie (optional)",
   "audio_description.tmdb.year": "Jahr (optional)",
   "audio_description.tmdb.production": "Film oder Serie auswählen",
@@ -113,6 +114,7 @@
   "audio_description.project.status.exporting": "Bearbeitetes Projekt wird exportiert ...",
   "audio_description.project.status.ready": "Projekt bereit.",
   "audio_description.project.success": "MP3 und Projekt wurden erfolgreich aktualisiert.",
+  "audio_description.project.repair_text": "Die Beschreibung bei {time} dauert {actual} s, verfügbar sind {available} s. Möchten Sie den Text kürzen?",
   "audio_description.project.text": "Beschreibungstext:",
   "audio_description.project.title": "Audiodeskriptionsprojekt bearbeiten",
   "audio_description.project_saved": "Bearbeitbares Projekt gespeichert: {path}",

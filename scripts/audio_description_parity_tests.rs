@@ -60,6 +60,7 @@ fn legacy_checkpoint_preserves_normal_defaults_and_refuses_unknown_layout() {
     let checkpoint: AudioDescriptionPartialCheckpoint = serde_json::from_value(legacy_checkpoint()).unwrap();
     assert!(!checkpoint.allow_nonverbal_vocals);
     assert!(!checkpoint.allow_dialogue_overlap);
+    assert!(checkpoint.user_prompt.is_empty());
     assert_eq!(checkpoint.source_volume, 1.0);
     assert_eq!(checkpoint.resume_for_chunks(&chunks(&[0.0, 180.0, 360.0])).unwrap().completed_chunks, 1);
     assert!(checkpoint.resume_for_chunks(&chunks(&[0.0, 90.0, 180.0, 360.0])).is_err());
@@ -72,6 +73,7 @@ fn checkpoint_round_trip_keeps_compatibility_mode_and_vocal_verifications() {
         AudioDescriptionChunkMode::Mp4, &chunks(&[0.0, 180.0, 360.0])));
     checkpoint.allow_nonverbal_vocals = true;
     checkpoint.allow_dialogue_overlap = true;
+    checkpoint.user_prompt = "Descrivi soprattutto gli abiti.".into();
     checkpoint.source_volume = 0.35;
     checkpoint.verified_nonverbal_ids = vec!["NV-1000".into()];
     let restored: AudioDescriptionPartialCheckpoint = serde_json::from_slice(&serde_json::to_vec(&checkpoint).unwrap()).unwrap();
@@ -79,6 +81,7 @@ fn checkpoint_round_trip_keeps_compatibility_mode_and_vocal_verifications() {
     assert_eq!(restored.source_volume, 0.35);
     assert!(restored.allow_nonverbal_vocals);
     assert!(restored.allow_dialogue_overlap);
+    assert_eq!(restored.user_prompt, checkpoint.user_prompt);
     assert_eq!(restored.resume_for_chunks(&chunks(&[0.0, 60.0, 120.0, 180.0, 360.0])).unwrap().completed_chunks, 3);
     assert_eq!(restored.verified_nonverbal_ids, ["NV-1000"]);
 }
@@ -371,9 +374,12 @@ fn project_dialogue_overlap_is_opt_in_and_keeps_cue_boundaries() {
         "descriptions":[first,next], "excluded_descriptions":[]
     })).unwrap();
     assert!(!project.allow_dialogue_overlap);
+    assert!(project.user_prompt.is_empty());
+    project.user_prompt = "Usa un tono meno formale.".into();
     assert_eq!(project_edit_available_duration(&project, 0).unwrap(), Some(0.0));
     project.allow_dialogue_overlap = true;
     let restored: AudioDescriptionProject = serde_json::from_slice(&serde_json::to_vec(&project).unwrap()).unwrap();
+    assert_eq!(restored.user_prompt, project.user_prompt);
     assert!(restored.allow_dialogue_overlap);
     assert_eq!(project_edit_available_duration(&restored, 0).unwrap(), Some(3.0));
     assert_eq!(project_edit_available_duration(&restored, 1).unwrap(), Some(15.0));

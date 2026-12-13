@@ -110,6 +110,7 @@ struct CreateJob {
     output_path: PathBuf,
     language_code: String,
     verbosity: Verbosity,
+    user_prompt: String,
     allow_extended_pauses: bool,
     allow_nonverbal_vocals: bool,
     allow_dialogue_overlap: bool,
@@ -251,6 +252,8 @@ struct AudioDescriptionPartialCheckpoint {
     source_duration_sec: f64,
     language_code: String,
     verbosity: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    user_prompt: String,
     allow_extended_pauses: bool,
     #[serde(default)]
     allow_nonverbal_vocals: bool,
@@ -468,6 +471,8 @@ pub struct AudioDescriptionProject {
     pub language: String,
     pub language_code: String,
     pub verbosity: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user_prompt: String,
     pub allow_extended_pauses: bool,
     #[serde(default)]
     pub allow_nonverbal_vocals: bool,
@@ -3919,6 +3924,7 @@ fn save_partial_checkpoint(
         source_duration_sec,
         language_code: job.language_code.clone(),
         verbosity: job.verbosity.as_bridge().to_string(),
+        user_prompt: job.user_prompt.clone(),
         allow_extended_pauses: job.allow_extended_pauses,
         allow_nonverbal_vocals: job.allow_nonverbal_vocals,
         allow_dialogue_overlap: job.allow_dialogue_overlap,
@@ -3989,6 +3995,7 @@ fn job_from_checkpoint(
         output_path: checkpoint.output_mp3_path,
         language_code: checkpoint.language_code,
         verbosity: Verbosity::from_settings(&checkpoint.verbosity),
+        user_prompt: checkpoint.user_prompt.clone(),
         allow_extended_pauses: checkpoint.allow_extended_pauses,
         allow_nonverbal_vocals: checkpoint.allow_nonverbal_vocals,
         allow_dialogue_overlap: checkpoint.allow_dialogue_overlap,
@@ -4103,6 +4110,7 @@ fn build_project(
         language: job.language_code.clone(),
         language_code: job.language_code.clone(),
         verbosity: job.verbosity.as_bridge().into(),
+        user_prompt: job.user_prompt.clone(),
         allow_extended_pauses: job.allow_extended_pauses,
         allow_nonverbal_vocals: job.allow_nonverbal_vocals,
         allow_dialogue_overlap: job.allow_dialogue_overlap,
@@ -4425,6 +4433,7 @@ fn create_audio_description_attempt(
             chunks,
             language: job.language_code.clone(),
             verbosity: job.verbosity.as_bridge().into(),
+            user_prompt: job.user_prompt.clone(),
             allow_extended_pauses: job.allow_extended_pauses,
             allow_nonverbal_vocals: job.allow_nonverbal_vocals,
             allow_dialogue_overlap: job.allow_dialogue_overlap,
@@ -6354,7 +6363,7 @@ fn open_create_dialog_impl(
     let saved = settings.lock().unwrap().clone();
     let d = Dialog::builder(dialog_parent, &tr("audio_description.title"))
         .with_style(DialogStyle::DefaultDialogStyle | DialogStyle::ResizeBorder)
-        .with_size(760, 680)
+        .with_size(760, 715)
         .build();
     let p = Panel::builder(&d).build();
     let root = BoxSizer::builder(Orientation::Vertical).build();
@@ -6439,6 +6448,20 @@ fn open_create_dialog_impl(
     );
     row.add(&verbosity, 1, SizerFlag::Expand | SizerFlag::All, 5);
     root.add_sizer(&row, 0, SizerFlag::Expand, 0);
+    let prompt_label = tr("audio_description.user_prompt");
+    let prompt_row = BoxSizer::builder(Orientation::Horizontal).build();
+    let prompt_text = StaticText::builder(&p).with_label(&prompt_label).build();
+    let user_prompt = TextCtrl::builder(&p).build();
+    user_prompt.set_accessibility_label(&prompt_label);
+    user_prompt.set_value(&saved.audio_description_user_prompt);
+    prompt_row.add(
+        &prompt_text,
+        0,
+        SizerFlag::AlignCenterVertical | SizerFlag::All,
+        5,
+    );
+    prompt_row.add(&user_prompt, 1, SizerFlag::Expand | SizerFlag::All, 5);
+    root.add_sizer(&prompt_row, 0, SizerFlag::Expand, 0);
     let extended = CheckBox::builder(&p)
         .with_label(&tr("audio_description.extended"))
         .build();
@@ -7476,6 +7499,7 @@ fn open_create_dialog_impl(
         {
             let mut st = settings_run.lock().unwrap();
             st.audio_description_gemini_api_key = personal_api_key_value.clone();
+            st.audio_description_user_prompt = user_prompt.get_value();
             st.save();
         }
 
@@ -7530,6 +7554,7 @@ fn open_create_dialog_impl(
             output_path,
             language_code,
             verbosity: verbosity_value,
+            user_prompt: user_prompt.get_value().trim().to_owned(),
             allow_extended_pauses: extended.get_value() && !create_video_output.get_value(),
             allow_nonverbal_vocals: nonverbal.get_value(),
             allow_dialogue_overlap: dialogue_overlap.get_value(),
@@ -7586,11 +7611,11 @@ fn open_create_dialog_impl(
         if initial_sonarpad_ai { sonarpad_code.set_focus(); } else { api.set_focus(); }
     }
     d.show_modal();
-    // Persist the shared personal key even when the user only opens this form
-    // to enter credentials, without starting an audio-description job.
+    // Remember edits and deletions even when the dialog closes without starting a job.
     {
         let mut current = settings.lock().unwrap();
         current.audio_description_gemini_api_key = api_value().trim().to_string();
+        current.audio_description_user_prompt = user_prompt.get_value();
         current.audio_description_use_sonarpad_ai = ai_access.get_selection().unwrap_or(0) == 1;
         current.sonarpad_ai_access_code = sonarpad_code_value().trim().to_string();
         current.save();
@@ -8260,6 +8285,7 @@ fn audio_description_job_from_project(
         output_path,
         language_code: project.language_code.clone(),
         verbosity: Verbosity::from_settings(&project.verbosity),
+        user_prompt: project.user_prompt.clone(),
         allow_extended_pauses: project.allow_extended_pauses,
         allow_nonverbal_vocals: project.allow_nonverbal_vocals,
         allow_dialogue_overlap: project.allow_dialogue_overlap,
