@@ -4,7 +4,7 @@ use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -324,6 +324,27 @@ fn with_server_retry_after(error: &anyhow::Error, delay: Duration) -> Duration {
         .fold(delay, Duration::max)
 }
 
+// Keep the cached or online metadata first, filling gaps from the shipped catalog.
+pub fn complete_voice_catalog(voices: Vec<VoiceInfo>) -> Vec<VoiceInfo> {
+    let bundled: Vec<VoiceInfo> =
+        serde_json::from_slice(include_bytes!("../assets/edge_voices.json"))
+            .unwrap_or_else(|err| {
+                eprintln!("Edge TTS: catalogo voci integrato non valido: {err}");
+                Vec::new()
+            });
+    let mut seen = HashSet::new();
+    voices
+        .into_iter()
+        .chain(bundled)
+        .filter(|voice| {
+            !voice.short_name.trim().is_empty()
+                && !voice.friendly_name.trim().is_empty()
+                && !voice.locale.trim().is_empty()
+                && seen.insert(voice.short_name.to_ascii_lowercase())
+        })
+        .collect()
+}
+
 pub async fn get_edge_voices() -> Result<Vec<VoiceInfo>> {
     let client = reqwest::Client::builder()
         .user_agent(EDGE_TTS_USER_AGENT)
@@ -334,13 +355,17 @@ pub async fn get_edge_voices() -> Result<Vec<VoiceInfo>> {
         "{}?TrustedClientToken={}",
         VOICE_LIST_URL, TRUSTED_CLIENT_TOKEN
     );
-    Ok(client
+    let voices = client
         .get(url)
         .send()
         .await?
         .error_for_status()?
         .json::<Vec<VoiceInfo>>()
-        .await?)
+        .await?;
+    if voices.is_empty() {
+        return Err(anyhow!("Edge TTS: catalogo voci vuoto"));
+    }
+    Ok(voices)
 }
 
 // Compatibility path for short operations without a cancellation token.
@@ -1898,6 +1923,34 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio_tungstenite::{accept_async, accept_hdr_async};
 
+    #[test]
+    fn bundled_catalog_has_italian_isabella_without_cache_or_network() {
+        let voices = complete_voice_catalog(Vec::new());
+        assert!(voices.len() >= 322);
+        assert!(voices.iter().any(|v| {
+            v.short_name == "it-IT-IsabellaNeural"
+                && v.locale == "it-IT"
+                && v.friendly_name.contains("Microsoft Isabella")
+        }));
+    }
+
+    #[test]
+    fn partial_catalog_preserves_updates_and_fills_missing_voices_once() {
+        let mut diego = complete_voice_catalog(Vec::new())
+            .into_iter()
+            .find(|v| v.short_name == "it-IT-DiegoNeural")
+            .unwrap();
+        diego.friendly_name = "Updated Diego".into();
+        let mut extra = diego.clone();
+        extra.short_name = "it-IT-NewNeural".into();
+        let voices = complete_voice_catalog(vec![diego.clone(), extra, diego]);
+        assert_eq!(voices[0].friendly_name, "Updated Diego");
+        assert_eq!(voices[1].short_name, "it-IT-NewNeural");
+        for name in ["it-IT-DiegoNeural", "it-IT-IsabellaNeural"] {
+            assert_eq!(voices.iter().filter(|v| v.short_name == name).count(), 1);
+        }
+    }
+
     fn no_delay(_: &anyhow::Error, _: usize) -> Duration {
         Duration::ZERO
     }
@@ -2113,7 +2166,7 @@ mod tests {
         let error = map_connect_error(tungstenite::Error::Http(Box::new(response)));
         let message = error.to_string();
         assert!(message.contains("403 Forbidden"));
-        assert!(message.contains(WSS_URL_BASE));
+        assert!(message.contains(EdgeEndpoint::Legacy.label()));
         assert!(!message.contains("secret"));
         assert!(!message.contains(TRUSTED_CLIENT_TOKEN));
         assert!(!message.contains("ConnectionId"));

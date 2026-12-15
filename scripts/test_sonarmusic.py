@@ -49,21 +49,23 @@ struct YoutubeSearchResult {title:String,url:String,is_collection:bool,duration:
 fn normalize_ui_language(s:&str)->String{s.into()}
 fn show_message_dialog(_: &Frame,_:&str,_:&str){}
 fn append_podcast_log(_:&str){}
-struct UiStrings {youtube_open_video:String, open:String, youtube_format_label:String, youtube_quality_label:String, youtube_quality_best:String, youtube_quality_standard:String, youtube_save:String}
+struct UiStrings {cancel:String, youtube_open_video:String, open:String, youtube_format_label:String, youtube_quality_label:String, youtube_quality_best:String, youtube_quality_standard:String, youtube_save:String}
 fn current_ui_strings()->&'static UiStrings{
  static STRINGS:std::sync::OnceLock<UiStrings>=std::sync::OnceLock::new();
- STRINGS.get_or_init(||UiStrings{youtube_open_video:"Open video".into(),open:"Open".into(),youtube_format_label:"Format".into(),youtube_quality_label:"Quality".into(),youtube_quality_best:"Best".into(),youtube_quality_standard:"Standard".into(),youtube_save:"Save video".into()})
+ STRINGS.get_or_init(||UiStrings{cancel:"Cancel".into(),youtube_open_video:"Open video".into(),open:"Open".into(),youtube_format_label:"Format".into(),youtube_quality_label:"Quality".into(),youtube_quality_best:"Best".into(),youtube_quality_standard:"Standard".into(),youtube_save:"Save video".into()})
 }
 const YOUTUBE_SAVE_FORMATS:&[&str]=&["mp3","mp4"];
-struct YoutubeSearchProgressDialog;
-impl YoutubeSearchProgressDialog {fn destroy(self){}}
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use wxdragon::timer::Timer;
+fn cancel_window_close(event: &WindowEventData) {event.skip(false);}
 struct YoutubeTranscriptionDownload {path:std::path::PathBuf}
-fn open_youtube_save_progress_dialog(_: &Dialog)->YoutubeSearchProgressDialog{YoutubeSearchProgressDialog}
 fn prompt_youtube_save_path(_: &Dialog,_:&str,_:&str,_:&str)->Result<Option<std::path::PathBuf>,String>{Ok(None)}
 fn show_message_subdialog(_: &Dialog,_:&str,_:&str){}
 fn youtube_save_completed_message(_: &std::path::Path)->String{String::new()}
-fn save_youtube_to_path(_:&str,_:&str,_:&str,path:std::path::PathBuf)->Result<std::path::PathBuf,String>{Ok(path)}
-fn download_youtube_for_transcription(_:&str,_:&str)->Result<YoutubeTranscriptionDownload,String>{Err(String::new())}
+fn save_youtube_to_path(_:&str,_:&str,_:&str,path:std::path::PathBuf,_:&AtomicBool)->Result<std::path::PathBuf,String>{Ok(path)}
+fn download_youtube_for_transcription(_:&str,_:&str,_:&AtomicBool)->Result<YoutubeTranscriptionDownload,String>{Err(String::new())}
 mod media_transcription {
  pub fn action_label()->String{"Transcribe video".into()}
  pub fn open_dialog_with_input(_: &wxdragon::prelude::Dialog,_:Option<std::path::PathBuf>){}
@@ -77,6 +79,7 @@ harness = harness.replace('UI', (ROOT/'src/sonarmusic_window.rs').as_posix())
 
 # Compile the actual MPV command builder too, with filesystem/UI helpers stubbed.
 main_source = (ROOT / 'src/main.rs').read_text(encoding='utf8')
+harness += main_source[main_source.index('fn youtube_search_progress_label('):main_source.index('struct YoutubeTranscriptionDownload {')]
 command_source = main_source[main_source.index('fn configure_youtube_mpv_command('):main_source.index('fn spawn_youtube_mpv(')]
 harness += r"""
 mod playback_command_tests {

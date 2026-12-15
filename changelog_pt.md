@@ -1,5 +1,13 @@
 Registo de alterações
 
+Versão 0.5.8 - 15 de dezembro de 2026
+
+1. O primeiro documento novo chama-se «Sem título». Os seguintes são numerados a partir de «Sem título 2». Depois de fechar ou guardar todos os documentos sem nome, o próximo volta a chamar-se «Sem título».
+
+2. Ao guardar um ficheiro do SonarMusic ou do SonarTube, o botão «Cancelar» recebe imediatamente o foco para facilitar a utilização com o VoiceOver. Também pode premir Esc para interromper a transferência ou a conversão.
+
+3. Se a lista de vozes da Microsoft estiver incompleta ou não for possível transferi-la, o Sonarpad acrescenta as vozes em falta a partir do catálogo integrado. Assim, pode voltar a encontrar a voz Elsa nas definições.
+
 Versão 0.5.7 - 13 de dezembro de 2026
 
 1. Quando o TMDB identifica um filme ou uma série de animação, o Sonarpad procura automaticamente o título no AniList. As ilustrações das personagens ajudam o Gemini a reconhecer quem aparece em cena. Se não houver uma correspondência fiável ou faltarem imagens, a audiodescrição prossegue normalmente.

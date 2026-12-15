@@ -1,5 +1,13 @@
 Änderungsprotokoll
 
+Version 0.5.8 – 15. Dezember 2026
+
+1. Das erste neue Dokument heißt „Unbenannt“. Weitere Dokumente werden ab „Unbenannt 2“ nummeriert. Sobald du alle unbenannten Dokumente geschlossen oder gespeichert hast, heißt das nächste wieder „Unbenannt“.
+
+2. Wenn du eine Datei aus SonarMusic oder SonarTube speicherst, erhält die Taste „Abbrechen“ sofort den Fokus, damit du sie mit VoiceOver leichter erreichst. Du kannst den Download oder die Konvertierung auch mit der Esc-Taste abbrechen.
+
+3. Wenn die Liste der Microsoft-Stimmen unvollständig ist oder der Download fehlschlägt, ergänzt Sonarpad die fehlenden Stimmen aus der integrierten Liste. So findest du auch Elsa wieder in den Einstellungen.
+
 Version 0.5.7 – 13. Dezember 2026
 
 1. Erkennt TMDB einen Animationsfilm oder eine animierte Serie, sucht Sonarpad den Titel automatisch bei AniList. Die Figurenbilder helfen Gemini dabei, die Figuren in einer Szene zu erkennen. Fehlt ein eindeutiger Treffer oder sind keine Bilder verfügbar, läuft die Audiodeskription wie gewohnt weiter.

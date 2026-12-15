@@ -809,6 +809,7 @@ fn player_for_watch_url(
     video: bool,
     max_height: Option<u64>,
     playback: bool,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<Media, String> {
     let url = reqwest::Url::parse(watch_url).map_err(|_| "Invalid watch URL")?;
     if url.host_str() != Some("www.youtube.com") || url.path() != "/watch" {
@@ -820,21 +821,22 @@ fn player_for_watch_url(
         .map(|(_, value)| value.into_owned())
         .filter(|id| valid_video_id(id))
         .ok_or("Invalid video ID")?;
-    resolve_player(&id, video, max_height, playback)
+    resolve_player(&id, video, max_height, playback, cancel)
 }
 
 use crate::youtube_playback::{AudioTrack, Media, hls_attribute, parse_hls_attributes};
 
 pub fn resolve_playback(watch_url: &str, video: bool) -> Result<Media, String> {
-    player_for_watch_url(watch_url, video, Some(480), true)
+    player_for_watch_url(watch_url, video, Some(480), true, &std::sync::atomic::AtomicBool::new(false))
 }
 
 pub fn resolve_download(
     watch_url: &str,
     video: bool,
     max_height: Option<u64>,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<Media, String> {
-    player_for_watch_url(watch_url, video, max_height, false)
+    player_for_watch_url(watch_url, video, max_height, false, cancel)
 }
 
 pub(crate) fn is_youtube_copyright_block(reason: &str) -> bool {
@@ -857,6 +859,7 @@ fn resolve_player(
     video: bool,
     max_height: Option<u64>,
     playback: bool,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<Media, String> {
     static HTTP: OnceLock<reqwest::blocking::Client> = OnceLock::new();
     let client = HTTP.get_or_init(reqwest::blocking::Client::new);
@@ -864,6 +867,9 @@ fn resolve_player(
     {
         // Bootstrap visitor data with VISIONOS itself, without trying Android first.
         for _ in 0..2 {
+            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(crate::youtube_save_attempt::CANCELLED.into());
+            }
             let Some(data) = vision_player(id, "en", visitor.as_deref().unwrap_or("")) else {
                 break;
             };
@@ -910,6 +916,9 @@ fn resolve_player(
     ];
     let mut last_error = "Direct playback unavailable".to_owned();
     for (name, version, client_id, user_agent, mut context) in clients {
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(crate::youtube_save_attempt::CANCELLED.into());
+        }
         context["hl"] = Value::from("en");
         context["gl"] = Value::from("US");
         context["clientName"] = Value::from(name);

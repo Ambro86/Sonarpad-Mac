@@ -75,10 +75,11 @@ struct CurrentArticleState;
 struct UiStrings {
     document_untitled: String,
 }
-fn current_ui_strings() -> UiStrings {
-    UiStrings {
+fn current_ui_strings() -> &'static UiStrings {
+    static UI: std::sync::LazyLock<UiStrings> = std::sync::LazyLock::new(|| UiStrings {
         document_untitled: "Untitled".into(),
-    }
+    });
+    &UI
 }
 fn announce_voiceover_message(_: &str) {}
 fn append_podcast_log(_: &str) {}
@@ -169,7 +170,7 @@ impl Session {
 fn new_empty_documents_keep_distinct_sequential_titles() {
     let s = Session::default();
     documents::update_title(&s.frame, &s.state);
-    assert_eq!(s.frame.get_title(), "Untitled 1 — Sonarpad");
+    assert_eq!(s.frame.get_title(), "Untitled — Sonarpad");
     s.command(documents::ID_NEW_DOCUMENT);
     assert_eq!(s.frame.get_title(), "Untitled 2 — Sonarpad");
     s.command(documents::ID_NEW_DOCUMENT);
@@ -177,7 +178,7 @@ fn new_empty_documents_keep_distinct_sequential_titles() {
     s.command(documents::ID_PREVIOUS_DOCUMENT);
     assert_eq!(s.frame.get_title(), "Untitled 2 — Sonarpad");
     s.command(documents::ID_PREVIOUS_DOCUMENT);
-    assert_eq!(s.frame.get_title(), "Untitled 1 — Sonarpad");
+    assert_eq!(s.frame.get_title(), "Untitled — Sonarpad");
     s.command(documents::ID_CLOSE_DOCUMENT);
     assert_eq!(s.frame.get_title(), "Untitled 2 — Sonarpad");
     s.command(documents::ID_NEW_DOCUMENT);
@@ -189,7 +190,7 @@ fn closing_last_document_hides_window_and_new_reopens_without_phantom_tabs() {
     let s = Session::default();
     s.frame.show(true);
     documents::update_title(&s.frame, &s.state);
-    assert_eq!(s.frame.get_title(), "Untitled 1 — Sonarpad");
+    assert_eq!(s.frame.get_title(), "Untitled — Sonarpad");
     s.command(documents::ID_CLOSE_DOCUMENT);
     assert!(!s.frame.is_shown());
     assert_eq!(s.frame.get_title(), "Sonarpad");
@@ -199,10 +200,43 @@ fn closing_last_document_hides_window_and_new_reopens_without_phantom_tabs() {
     assert_eq!(s.frame.get_title(), "Sonarpad");
     s.command(documents::ID_NEW_DOCUMENT);
     assert!(s.frame.is_shown());
-    assert_eq!(s.frame.get_title(), "Untitled 2 — Sonarpad");
+    assert_eq!(s.frame.get_title(), "Untitled — Sonarpad");
     s.command(documents::ID_CLOSE_DOCUMENT);
     assert!(!s.frame.is_shown());
     assert_eq!(s.frame.get_title(), "Sonarpad");
+}
+
+#[test]
+fn closing_last_untitled_restarts_numbering_with_a_saved_file_still_open() {
+    let s = Session::default();
+    s.open("notes.txt", "notes");
+    s.command(documents::ID_NEW_DOCUMENT);
+    assert_eq!(s.frame.get_title(), "Untitled — Sonarpad");
+    s.command(documents::ID_NEW_DOCUMENT);
+    assert_eq!(s.frame.get_title(), "Untitled 2 — Sonarpad");
+    s.command(documents::ID_CLOSE_DOCUMENT);
+    s.command(documents::ID_NEW_DOCUMENT);
+    assert_eq!(s.frame.get_title(), "Untitled 3 — Sonarpad");
+    s.command(documents::ID_CLOSE_DOCUMENT);
+    s.command(documents::ID_CLOSE_DOCUMENT);
+    assert_eq!(s.frame.get_title(), "notes.txt — Sonarpad");
+    s.command(documents::ID_NEW_DOCUMENT);
+    assert_eq!(s.frame.get_title(), "Untitled — Sonarpad");
+}
+
+#[test]
+fn saving_last_untitled_restarts_numbering() {
+    let s = Session::default();
+    documents::update_title(&s.frame, &s.state);
+    s.command(documents::ID_NEW_DOCUMENT);
+    s.state.lock().unwrap().opened_path = Some("second.txt".into());
+    s.command(documents::ID_PREVIOUS_DOCUMENT);
+    assert_eq!(s.frame.get_title(), "Untitled — Sonarpad");
+    s.state.lock().unwrap().opened_path = Some("first.txt".into());
+    s.command(documents::ID_NEW_DOCUMENT);
+    assert_eq!(s.frame.get_title(), "Untitled — Sonarpad");
+    s.command(documents::ID_NEW_DOCUMENT);
+    assert_eq!(s.frame.get_title(), "Untitled 2 — Sonarpad");
 }
 
 #[test]
@@ -220,7 +254,7 @@ fn closing_multiple_documents_keeps_window_until_the_final_close() {
     assert_eq!(s.frame.get_title(), "Sonarpad");
     s.command(documents::ID_NEW_DOCUMENT);
     assert!(s.frame.is_shown());
-    assert!(s.frame.get_title().starts_with("Untitled "));
+    assert_eq!(s.frame.get_title(), "Untitled — Sonarpad");
 }
 
 #[test]

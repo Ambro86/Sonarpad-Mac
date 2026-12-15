@@ -1,5 +1,13 @@
 Seznam změn
 
+Verze 0.5.8 - 15. prosince 2026
+
+1. První nový dokument se jmenuje „Bez názvu“. Číslování dalších dokumentů začíná názvem „Bez názvu 2“. Jakmile všechny nepojmenované dokumenty zavřete nebo uložíte, další se bude opět jmenovat „Bez názvu“.
+
+2. Při ukládání souboru ze SonarMusic nebo SonarTube se nyní automaticky nastaví fokus na tlačítko „Zrušit“, aby bylo snadno dostupné s VoiceOverem. Stahování nebo převod můžete přerušit také klávesou Esc.
+
+3. Pokud je seznam hlasů Microsoft neúplný nebo se ho nepodaří stáhnout, Sonarpad doplní chybějící hlasy z vestavěného seznamu. V nastavení tak znovu najdete i hlas Elsa.
+
 Verze 0.5.7 - 13. prosince 2026
 
 1. Když TMDB označí film nebo seriál jako animovaný, Sonarpad automaticky vyhledá titul na AniListu. Gemini využije ilustrace postav jako pomůcku při jejich rozpoznávání ve scéně. Pokud titul nelze spolehlivě určit nebo chybějí obrázky, tvorba audiopopisu pokračuje jako obvykle.

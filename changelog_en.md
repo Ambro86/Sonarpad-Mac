@@ -1,5 +1,13 @@
 Changelog
 
+Version 0.5.8 - December 15, 2026
+
+1. The first new document is called “Untitled”. Additional documents are numbered starting with “Untitled 2”. Once you close or save all untitled documents, the next one is called “Untitled” again.
+
+2. When you save a file from SonarMusic or SonarTube, the Cancel button now receives focus immediately for easier access with VoiceOver. You can also press Esc to stop the download or conversion.
+
+3. If the Microsoft voice list is incomplete or fails to download, Sonarpad adds the missing voices from its built-in list. You can find Elsa in Settings again.
+
 Version 0.5.7 - December 13, 2026
 
 1. When TMDB identifies an animated film or series, Sonarpad automatically searches AniList. Gemini uses character illustrations to help identify who is on screen. If no reliable match or images are available, audio description continues as usual.

@@ -92,7 +92,7 @@ class MacYoutubeWindowsParityTests(unittest.TestCase):
     def test_audio_description_still_uses_same_save_wrapper(self):
         b = block('let choice_audio_description = choice;', 'let choice_favorite = choice;')
         self.assertIn('open_youtube_save_progress_dialog', b)
-        self.assertIn('save_youtube_to_path(&url, "mp4", &quality, output_path)', b)
+        self.assertIn('save_youtube_to_path(&url, "mp4", &quality, output_path, &cancel)', b)
 
 
 if __name__ == '__main__':

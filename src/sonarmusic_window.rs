@@ -432,11 +432,12 @@ pub(crate) fn open(
                 &suggestions.borrow(),
                 !history.borrow().is_empty(),
             );
-            *progress.borrow_mut() = Some(crate::open_youtube_save_progress_dialog(&dialog));
+            let (save_progress, cancel) = crate::open_youtube_save_progress_dialog(&dialog);
+            *progress.borrow_mut() = Some(save_progress);
             let tx = tx.clone();
             std::thread::spawn(move || {
                 let reply = if let Some(output) = output {
-                    crate::save_youtube_to_path(&url, selected_format, selected_quality, output)
+                    crate::save_youtube_to_path(&url, selected_format, selected_quality, output, &cancel)
                         .map(|path| {
                             if description {
                                 Reply::AudioDescription(path)
@@ -445,7 +446,7 @@ pub(crate) fn open(
                             }
                         })
                 } else {
-                    crate::download_youtube_for_transcription(&url, &item.title)
+                    crate::download_youtube_for_transcription(&url, &item.title, &cancel)
                         .map(Reply::Transcription)
                 };
                 let _ = tx.send(reply);
@@ -784,7 +785,7 @@ pub(crate) fn open(
             if let Some(progress) = progress_timer.borrow_mut().take() {
                 progress.destroy();
             }
-            let failed = reply.is_err();
+            let failed = matches!(&reply, Err(error) if error != crate::youtube_save_attempt::CANCELLED);
             match reply {
                 Ok(Reply::Page(request, page, more)) => {
                     sg.borrow_mut().take();
@@ -850,6 +851,7 @@ pub(crate) fn open(
                         Some(download.path.clone()),
                     );
                 }
+                Err(error) if error == crate::youtube_save_attempt::CANCELLED => {}
                 Err(error) => {
                     crate::append_podcast_log(&error);
                     status.set_label(&error);

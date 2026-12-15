@@ -53,17 +53,26 @@ fn document_title(state: &CurrentDocumentState) -> String {
             let number = DOCUMENTS.with(|documents| {
                 let mut documents = documents.borrow_mut();
                 let active = documents.active;
-                let document = &mut documents.items[active];
-                if document.untitled_number == 0 {
-                    document.untitled_number = NEXT_UNTITLED_NUMBER.with(|next| {
-                        let number = next.get();
+                if documents.items[active].untitled_number == 0 {
+                    // Saved documents can retain their old number in the snapshot.
+                    let has_untitled = documents
+                        .items
+                        .iter()
+                        .any(|doc| doc.untitled_number != 0 && doc.state.opened_path.is_none());
+                    documents.items[active].untitled_number = NEXT_UNTITLED_NUMBER.with(|next| {
+                        let number = if has_untitled { next.get() } else { 1 };
                         next.set(number + 1);
                         number
                     });
                 }
-                document.untitled_number
+                documents.items[active].untitled_number
             });
-            format!("{} {number}", current_ui_strings().document_untitled)
+            let title = &current_ui_strings().document_untitled;
+            if number == 1 {
+                title.clone()
+            } else {
+                format!("{title} {number}")
+            }
         })
 }
 

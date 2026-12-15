@@ -11725,7 +11725,7 @@ fn refresh_all_radio_languages(radio_menu_state: &Arc<Mutex<RadioMenuState>>) {
 const COMMUNITY_NEWS_SOURCES_URL: &str = "https://sonarpad.com/api/get_community_news_sources.php";
 const ADD_COMMUNITY_NEWS_SOURCE_URL: &str =
     "https://sonarpad.com/api/add_community_news_source.php";
-const COMMUNITY_NEWS_USER_AGENT: &str = "SonarpadMac/0.5.7 (https://sonarpad.com)";
+const COMMUNITY_NEWS_USER_AGENT: &str = "SonarpadMac/0.5.8 (https://sonarpad.com)";
 
 #[derive(Debug, Clone)]
 struct CommunityArticleSource {
@@ -14163,6 +14163,7 @@ fn apply_loaded_voices(
     voices: Vec<edge_tts::VoiceInfo>,
 ) {
     let ui_language = settings.lock().unwrap().ui_language.clone();
+    let voices = edge_tts::complete_voice_catalog(voices);
     let language_list = build_language_list(&voices, &ui_language);
     {
         let mut v_lock = voices_data.lock().unwrap();
@@ -22598,6 +22599,7 @@ fn save_youtube_mp3_with_ffmpeg(
     downloads_dir: &Path,
     output_path: &Path,
     ytdlp: &Path,
+    cancel: &AtomicBool,
 ) -> Result<(), String> {
     let ffmpeg = ffmpeg_executable_path()
         .ok_or_else(|| "FFmpeg non trovato: impossibile convertire in MP3.".to_string())?;
@@ -22633,7 +22635,7 @@ fn save_youtube_mp3_with_ffmpeg(
         .arg("--")
         .arg(url);
     ytdlp_log_command_state("save_mp3_download", ytdlp, &command);
-    let output = command.output().map_err(|err| {
+    let output = youtube_save_attempt::run(&mut command, Duration::MAX, cancel).map_err(|err| {
         ytdlp_log_spawn_error("save_mp3_download", &err);
         format!("yt-dlp non avviato: {err}")
     })?;
@@ -22665,15 +22667,16 @@ fn save_youtube_mp3_with_ffmpeg(
         downloaded_path.display(),
         output_path.display()
     ));
-    let ffmpeg_output = Command::new(&ffmpeg)
+    let mut ffmpeg_command = Command::new(&ffmpeg);
+    ffmpeg_command
         .arg("-y")
         .arg("-i")
         .arg(downloaded_path.to_string_lossy().to_string())
         .arg("-vn")
         .arg("-codec:a")
         .arg("libmp3lame")
-        .arg(output_path.to_string_lossy().to_string())
-        .output()
+        .arg(output_path.to_string_lossy().to_string());
+    let ffmpeg_output = youtube_save_attempt::run(&mut ffmpeg_command, Duration::MAX, cancel)
         .map_err(|err| format!("avvio FFmpeg fallito: {err}"))?;
     ytdlp_log_output(
         "save_mp3_ffmpeg",
@@ -22713,6 +22716,7 @@ fn save_youtube_converted_with_ffmpeg(
     downloads_dir: &Path,
     output_path: &Path,
     ytdlp: &Path,
+    cancel: &AtomicBool,
 ) -> Result<(), String> {
     let ffmpeg = ffmpeg_executable_path().ok_or_else(|| {
         format!(
@@ -22786,7 +22790,7 @@ fn save_youtube_converted_with_ffmpeg(
     }
     command.arg("--").arg(url);
     ytdlp_log_command_state("save_convert_download", ytdlp, &command);
-    let output = command.output().map_err(|err| {
+    let output = youtube_save_attempt::run(&mut command, Duration::MAX, cancel).map_err(|err| {
         ytdlp_log_spawn_error("save_convert_download", &err);
         format!("yt-dlp non avviato: {err}")
     })?;
@@ -22825,9 +22829,9 @@ fn save_youtube_converted_with_ffmpeg(
         .arg("-i")
         .arg(downloaded_path.to_string_lossy().to_string());
     youtube_save_attempt::configure_output(&mut ffmpeg_command, format)?;
-    let ffmpeg_output = ffmpeg_command
-        .arg(output_path.to_string_lossy().to_string())
-        .output()
+    ffmpeg_command
+        .arg(output_path.to_string_lossy().to_string());
+    let ffmpeg_output = youtube_save_attempt::run(&mut ffmpeg_command, Duration::MAX, cancel)
         .map_err(|err| format!("avvio FFmpeg fallito: {err}"))?;
     ytdlp_log_output(
         "save_convert_ffmpeg",
@@ -22867,13 +22871,14 @@ fn save_resolved_media(
     media: &youtube_playback::Media,
     format: &str,
     output: &Path,
+    cancel: &AtomicBool,
 ) -> Result<(), String> {
     let ffmpeg = ffmpeg_executable_path().ok_or("FFmpeg")?;
     let temp = output.with_file_name(format!(".sonarpad-{}.{format}", uuid::Uuid::new_v4()));
     let mut command = Command::new(ffmpeg);
     youtube_save_attempt::configure_streams(&mut command, media, format)?;
     command.args(["-progress", "pipe:1"]).arg(&temp);
-    let result = youtube_save_attempt::run(&mut command, Duration::from_secs(60)).and_then(
+    let result = youtube_save_attempt::run(&mut command, Duration::from_secs(60), cancel).and_then(
         |output_status| {
             if !output_status.status.success() || std::fs::metadata(&temp)?.len() == 0 {
                 return Err(std::io::Error::other("Incomplete media"));
@@ -22892,17 +22897,30 @@ fn save_youtube_to_path(
     format: &str,
     quality: &str,
     output_path: PathBuf,
+    cancel: &AtomicBool,
 ) -> Result<PathBuf, String> {
-    let downloads_dir = app_storage_path("downloads");
     if !YOUTUBE_SAVE_FORMATS.contains(&format) {
         return Err(format!("Formato YouTube non supportato: {format}"));
     }
-    std::fs::create_dir_all(&downloads_dir)
-        .map_err(|err| format!("Impossibile creare la cartella download temporanea: {err}"))?;
     if let Some(parent_dir) = output_path.parent() {
         std::fs::create_dir_all(parent_dir)
             .map_err(|err| format!("Impossibile creare la cartella download: {err}"))?;
     }
+    let workspace = output_path.with_file_name(format!(".sonarpad-{}", uuid::Uuid::new_v4()));
+    youtube_save_attempt::staged(&output_path, &workspace, cancel, |file| {
+        save_youtube_in_directory(url, format, quality, &workspace, file, cancel)
+    })?;
+    Ok(output_path)
+}
+
+fn save_youtube_in_directory(
+    url: &str,
+    format: &str,
+    quality: &str,
+    downloads_dir: &Path,
+    output_path: &Path,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
     // Exports are independent of the playback-only video switch.
     let video = youtube_save_attempt::is_video(format);
     let height = (quality != "best").then_some(720);
@@ -22910,15 +22928,19 @@ fn save_youtube_to_path(
         Some(dailyemotion::resolve(&id, video, height))
     } else {
         youtube_playback::direct_watch_url(url, false)
-            .map(|watch| sonarmusic::resolve_download(&watch, video, height))
+            .map(|watch| sonarmusic::resolve_download(&watch, video, height, cancel))
     };
+    if cancel.load(Ordering::SeqCst) {
+        return Err(youtube_save_attempt::CANCELLED.into());
+    }
     if let Some(result) = native {
         match result {
-            Ok(media) if save_resolved_media(&media, format, &output_path).is_ok() => {
+            Ok(media) if save_resolved_media(&media, format, output_path, cancel).is_ok() => {
                 append_podcast_log("media.save direct success");
-                return Ok(output_path);
+                return Ok(());
             }
             Err(error) if error == dailyemotion::DELETED || sonarmusic::is_youtube_copyright_block(&error) => return Err(error),
+            _ if cancel.load(Ordering::SeqCst) => return Err(youtube_save_attempt::CANCELLED.into()),
             _ => append_podcast_log("media.save direct failed, trying yt-dlp"),
         }
     }
@@ -22934,19 +22956,20 @@ fn save_youtube_to_path(
         output_path.display()
     ));
     if format == "mp3" {
-        save_youtube_mp3_with_ffmpeg(url, &downloads_dir, &output_path, &ytdlp)?;
-        return Ok(output_path);
+        save_youtube_mp3_with_ffmpeg(url, downloads_dir, output_path, &ytdlp, cancel)?;
+        return Ok(());
     }
     if format != "mp4" {
         save_youtube_converted_with_ffmpeg(
             url,
             format,
             quality,
-            &downloads_dir,
-            &output_path,
+            downloads_dir,
+            output_path,
             &ytdlp,
+            cancel,
         )?;
-        return Ok(output_path);
+        return Ok(());
     }
 
     let build_command = |retry: bool| {
@@ -23010,19 +23033,16 @@ fn save_youtube_to_path(
         format!("yt-dlp: {err}")
     };
     let youtube = is_youtube_url(url);
-    let mut output = if youtube {
-        youtube_save_attempt::run(&mut command, Duration::from_secs(30))
-    } else {
-        command.output()
-    };
+    let limit = if youtube { Duration::from_secs(30) } else { Duration::MAX };
+    let mut output = youtube_save_attempt::run(&mut command, limit, cancel);
     if youtube && ffmpeg_executable_path().is_some() && youtube_save_attempt::should_retry(&output) {
         append_podcast_log("ytdlp.save.retry automatic client, separate MP4 video and M4A audio");
-        output = build_command(true).output();
+        output = youtube_save_attempt::run(&mut build_command(true), Duration::MAX, cancel);
     }
     let output = output.map_err(run_error)?;
     ytdlp_log_output("save", output.status, &output.stdout, &output.stderr);
     if output.status.success() && output_path.metadata().is_ok_and(|f| f.is_file() && f.len() > 0) {
-        return Ok(output_path);
+        return Ok(());
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -23080,8 +23100,16 @@ fn open_youtube_search_progress_dialog(parent: &dyn WxWidget) -> YoutubeSearchPr
     open_youtube_progress_dialog(parent, youtube_search_progress_label())
 }
 
-fn open_youtube_save_progress_dialog(parent: &dyn WxWidget) -> YoutubeSearchProgressDialog {
-    open_youtube_progress_dialog(parent, youtube_save_progress_label())
+fn open_youtube_save_progress_dialog(
+    parent: &dyn WxWidget,
+) -> (YoutubeSearchProgressDialog, Arc<AtomicBool>) {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let progress = open_youtube_progress_dialog_with_cancel(
+        parent,
+        youtube_save_progress_label(),
+        Some(Arc::clone(&cancel)),
+    );
+    (progress, cancel)
 }
 
 fn open_youtube_open_progress_dialog(
@@ -23124,14 +23152,25 @@ fn open_youtube_progress_dialog_with_cancel(
         SizerFlag::Expand | SizerFlag::Left | SizerFlag::Right | SizerFlag::Bottom,
         16,
     );
+    let mut cancel_focus = None;
     if let Some(cancel_requested) = cancel_requested {
+        const ID_MEDIA_CANCEL: i32 = 19651;
         let buttons = BoxSizer::builder(Orientation::Horizontal).build();
         let cancel_button = Button::builder(&panel)
+            .with_id(ID_MEDIA_CANCEL)
             .with_label(&current_ui_strings().cancel)
             .build();
         buttons.add_spacer(1);
         buttons.add(&cancel_button, 0, SizerFlag::All, 8);
         root.add_sizer(&buttons, 0, SizerFlag::Expand, 0);
+        dialog.set_escape_id(ID_MEDIA_CANCEL);
+        cancel_focus = Some(cancel_button);
+        let cancel_close = Arc::clone(&cancel_requested);
+        dialog.on_close(move |event| {
+            cancel_window_close(&event);
+            cancel_close.store(true, Ordering::SeqCst);
+            cancel_button.enable(false);
+        });
         let cancel_button_click = cancel_button;
         cancel_button.on_click(move |_| {
             cancel_requested.store(true, Ordering::SeqCst);
@@ -23140,6 +23179,9 @@ fn open_youtube_progress_dialog_with_cancel(
     }
     panel.set_sizer(root, true);
     dialog.show(true);
+    if let Some(button) = cancel_focus {
+        button.set_focus();
+    }
     let timer = Rc::new(Timer::new(&dialog));
     let timer_tick = Rc::clone(&timer);
     let progress_value = Rc::new(Cell::new(8i32));
@@ -23184,11 +23226,11 @@ impl Drop for YoutubeTranscriptionDownload {
     }
 }
 
-fn download_youtube_for_transcription(url: &str, title: &str) -> Result<YoutubeTranscriptionDownload, String> {
+fn download_youtube_for_transcription(url: &str, title: &str, cancel: &AtomicBool) -> Result<YoutubeTranscriptionDownload, String> {
     let directory = std::env::temp_dir()
         .join(format!("sonarpad-youtube-transcription-{}", uuid::Uuid::new_v4()));
     let output = directory.join(format!("{}.mp3", sanitize_filename(title)));
-    let result = save_youtube_to_path(url, "mp3", "best", output);
+    let result = save_youtube_to_path(url, "mp3", "best", output, cancel);
     if result.is_err() && directory.exists()
         && let Err(error) = std::fs::remove_dir_all(&directory)
     {
@@ -23473,6 +23515,7 @@ fn open_youtube_results_dialog(
             }
             youtube_busy_timer.store(false, Ordering::SeqCst);
             match save_result {
+                Err(err) if err == youtube_save_attempt::CANCELLED => {}
                 Ok(path) => show_message_subdialog(
                     &dialog_timer,
                     title,
@@ -23491,6 +23534,7 @@ fn open_youtube_results_dialog(
             }
             // Keep other YouTube actions blocked while the transcription dialog is open.
             match result {
+                Err(err) if err == youtube_save_attempt::CANCELLED => {}
                 Ok(path) => {
                     media_transcription::open_dialog_with_input(&dialog_timer, Some(path.path.clone()));
                 }
@@ -23513,6 +23557,7 @@ fn open_youtube_results_dialog(
             }
             youtube_busy_timer.store(false, Ordering::SeqCst);
             match audio_description_result {
+                Err(err) if err == youtube_save_attempt::CANCELLED => {}
                 Ok(path) => {
                     show_message_subdialog(
                         &dialog_timer,
@@ -23763,12 +23808,10 @@ fn open_youtube_results_dialog(
             let format = format.to_string();
             let quality = quality.to_string();
             let pending = Arc::clone(&youtube_pending_save_click);
-            if youtube_save_progress_click.borrow().is_none() {
-                *youtube_save_progress_click.borrow_mut() =
-                    Some(open_youtube_save_progress_dialog(&dialog_save));
-            }
+            let (progress, cancel) = open_youtube_save_progress_dialog(&dialog_save);
+            *youtube_save_progress_click.borrow_mut() = Some(progress);
             std::thread::spawn(move || {
-                let result = save_youtube_to_path(&url, &format, &quality, output_path);
+                let result = save_youtube_to_path(&url, &format, &quality, output_path, &cancel);
                 *pending.lock().unwrap() = Some(result);
             });
         } else {
@@ -23790,10 +23833,10 @@ fn open_youtube_results_dialog(
         let url = selected.url.clone();
         let title = youtube_result_title_for_save(selected);
         let pending = Arc::clone(&pending_transcription_click);
-        *transcription_progress_click.borrow_mut() =
-            Some(open_youtube_save_progress_dialog(&dialog_transcription));
+        let (progress, cancel) = open_youtube_save_progress_dialog(&dialog_transcription);
+        *transcription_progress_click.borrow_mut() = Some(progress);
         std::thread::spawn(move || {
-            let result = download_youtube_for_transcription(&url, &title);
+            let result = download_youtube_for_transcription(&url, &title, &cancel);
             *pending.lock().unwrap() = Some(result);
         });
     });
@@ -23844,12 +23887,10 @@ fn open_youtube_results_dialog(
             let url = result.url.clone();
             let quality = quality.to_string();
             let pending = Arc::clone(&youtube_pending_audio_description_click);
-            if youtube_audio_description_progress_click.borrow().is_none() {
-                *youtube_audio_description_progress_click.borrow_mut() =
-                    Some(open_youtube_save_progress_dialog(&dialog_audio_description));
-            }
+            let (progress, cancel) = open_youtube_save_progress_dialog(&dialog_audio_description);
+            *youtube_audio_description_progress_click.borrow_mut() = Some(progress);
             std::thread::spawn(move || {
-                let result = save_youtube_to_path(&url, "mp4", &quality, output_path);
+                let result = save_youtube_to_path(&url, "mp4", &quality, output_path, &cancel);
                 *pending.lock().unwrap() = Some(result);
             });
         } else {
@@ -31304,9 +31345,12 @@ fn main() {
         cached_tts: None,
     }));
 
-    if let Some(cached_voices) = load_cached_voices() {
-        apply_loaded_voices(&settings, &voices_data, &languages, cached_voices);
-    }
+    apply_loaded_voices(
+        &settings,
+        &voices_data,
+        &languages,
+        load_cached_voices().unwrap_or_default(),
+    );
 
     if automatic_background_refresh_enabled() {
         let rt_refresh = Arc::clone(&rt);

@@ -21,11 +21,11 @@ uuid={version="1.19",features=["v4"]}
     (WORK / 'src').mkdir(exist_ok=True)
     harness = r'''
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, atomic::AtomicBool};
 static LAST_DOWNLOAD: Mutex<Option<PathBuf>> = Mutex::new(None);
 fn append_podcast_log(_message: &str) {}
 fn sanitize_filename(title: &str) -> String { title.replace('/', "_") }
-fn save_youtube_to_path(url: &str, format: &str, quality: &str, path: PathBuf) -> Result<PathBuf, String> {
+fn save_youtube_to_path(url: &str, format: &str, quality: &str, path: PathBuf, _: &AtomicBool) -> Result<PathBuf, String> {
     assert_eq!(format, "mp3");
     assert_eq!(quality, "best");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -39,7 +39,7 @@ fn save_youtube_to_path(url: &str, format: &str, quality: &str, path: PathBuf) -
 fn downloaded_audio_is_available_then_cleaned_on_close() {
     let path;
     {
-        let download = download_youtube_for_transcription("fixture", "Video di prova").unwrap();
+        let download = download_youtube_for_transcription("fixture", "Video di prova", &AtomicBool::new(false)).unwrap();
         path = download.path.clone();
         assert!(path.is_file());
         assert_eq!(path.file_name().unwrap(), "Video di prova.mp3");
@@ -49,14 +49,14 @@ fn downloaded_audio_is_available_then_cleaned_on_close() {
 }
 #[test]
 fn identical_titles_do_not_overwrite_each_other() {
-    let first = download_youtube_for_transcription("one", "Titolo").unwrap();
-    let second = download_youtube_for_transcription("two", "Titolo").unwrap();
+    let first = download_youtube_for_transcription("one", "Titolo", &AtomicBool::new(false)).unwrap();
+    let second = download_youtube_for_transcription("two", "Titolo", &AtomicBool::new(false)).unwrap();
     assert_ne!(first.path, second.path);
     assert!(first.path.is_file() && second.path.is_file());
 }
 #[test]
 fn failed_download_removes_partial_audio() {
-    assert!(download_youtube_for_transcription("failed", "Parziale").is_err());
+    assert!(download_youtube_for_transcription("failed", "Parziale", &AtomicBool::new(false)).is_err());
     let path = LAST_DOWNLOAD.lock().unwrap().clone().unwrap();
     assert!(!path.exists());
     assert!(!path.parent().unwrap().exists());
@@ -65,7 +65,7 @@ fn failed_download_removes_partial_audio() {
 fn cleanup_keeps_transcript_saved_beside_audio() {
     let transcript;
     {
-        let download = download_youtube_for_transcription("fixture", "Audio").unwrap();
+        let download = download_youtube_for_transcription("fixture", "Audio", &AtomicBool::new(false)).unwrap();
         transcript = download.path.with_extension("txt");
         std::fs::write(&transcript, "Testo trascritto").unwrap();
     }
